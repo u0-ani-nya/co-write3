@@ -1,0 +1,717 @@
+/**
+ * AJAX 功能模块 - Vditor 适配版（完整修复版）
+ * 支持书架切换和编辑状态更新的无刷新操作
+ * 🔥 完全适配 Vditor 编辑器
+ * 🔥 修复：书架高亮切换 + 地址栏链接替换 + 文本编辑器内容同步问题
+ * 🔥 新增：与同步模块的文档切换协调机制
+ */
+
+// 🔥 安全的日志函数（防止 logDebug 未定义）
+function safeLogDebug(message) {
+    if (typeof window.logDebug === 'function') {
+        window.logDebug(message);
+    } else if (typeof logDebug === 'function') {
+        logDebug(message);
+    } else {
+        console.log('[AJAX调试] ' + message);
+    }
+}
+
+// 🔥 安全的状态栏函数
+function safeShowStatusBar(message) {
+    if (typeof window.showStatusBar === 'function') {
+        window.showStatusBar(message);
+    } else if (typeof showStatusBar === 'function') {
+        showStatusBar(message);
+    } else {
+        console.log('[状态] ' + message);
+    }
+}
+
+function safeHideStatusBar() {
+    if (typeof window.hideStatusBar === 'function') {
+        window.hideStatusBar();
+    } else if (typeof hideStatusBar === 'function') {
+        hideStatusBar();
+    }
+}
+
+// 🔥 安全获取全局变量
+function getDocId() {
+    if (typeof window.docId !== 'undefined' && window.docId !== null) return window.docId;
+    if (typeof docId !== 'undefined' && docId !== null) return docId;
+    
+    // 🔥 回退：从 URL 获取
+    const urlParams = new URLSearchParams(window.location.search);
+    return urlParams.get('doc');
+}
+
+function getIsNewDoc() {
+    if (typeof window.isNewDoc !== 'undefined') return window.isNewDoc;
+    if (typeof isNewDoc !== 'undefined') return isNewDoc;
+    return false;
+}
+
+function getHasUserClickedEdit() {
+    if (typeof window.hasUserClickedEdit !== 'undefined') return window.hasUserClickedEdit;
+    if (typeof hasUserClickedEdit !== 'undefined') return hasUserClickedEdit;
+    return false;
+}
+
+// 🔥 安全设置全局变量
+function setDocId(value) {
+    if (typeof docId !== 'undefined') docId = value;
+    window.docId = value;
+}
+
+function setIsNewDoc(value) {
+    if (typeof isNewDoc !== 'undefined') isNewDoc = value;
+    window.isNewDoc = value;
+}
+
+function setHasUserClickedEdit(value) {
+    if (typeof hasUserClickedEdit !== 'undefined') hasUserClickedEdit = value;
+    window.hasUserClickedEdit = value;
+}
+
+// 🔥🔥🔥 核心：Vditor 编辑器内容获取和设置
+function safeGetVditorInstance() {
+    // 尝试多种方式获取 Vditor 实例
+    if (typeof window.vditorInstance !== 'undefined' && window.vditorInstance !== null) {
+        return window.vditorInstance;
+    }
+    
+    if (typeof vditorInstance !== 'undefined' && vditorInstance !== null) {
+        return vditorInstance;
+    }
+    
+    if (typeof window.getVditorInstance === 'function') {
+        return window.getVditorInstance();
+    }
+    
+    return null;
+}
+
+function safeGetEditorContent() {
+    const vditor = safeGetVditorInstance();
+    
+    if (vditor && typeof vditor.getValue === 'function') {
+        return vditor.getValue() || '';
+    }
+    
+    safeLogDebug('⚠️ 无法获取 Vditor 内容');
+    return '';
+}
+
+function safeSetEditorContent(content) {
+    const vditor = safeGetVditorInstance();
+    
+    if (vditor && typeof vditor.setValue === 'function') {
+        try {
+            // 🔥 使用 Vditor 的 setValue 方法
+            // clearStack = false 保留撤销历史
+            vditor.setValue(content || '', false);
+            safeLogDebug('✅ Vditor 内容已设置，长度: ' + (content ? content.length : 0));
+            return true;
+        } catch (error) {
+            safeLogDebug('❌ Vditor setValue 失败: ' + error.message);
+            return false;
+        }
+    }
+    
+    safeLogDebug('⚠️ 无法设置 Vditor 内容：实例未找到');
+    return false;
+}
+
+// 🔥 检查编辑器是否准备就绪
+function isVditorReady() {
+    const vditor = safeGetVditorInstance();
+    return vditor !== null && typeof vditor.getValue === 'function';
+}
+
+/**
+ * 🚀 AJAX 切换文档功能 - Vditor 适配版（完整修复）
+ * @param {Event} event - 点击事件对象
+ * @param {string} newDocId - 目标文档ID
+ */
+async function switchDocumentAjax(event, newDocId) {
+    event.preventDefault();
+    
+    const currentDocId = getDocId();
+    
+    safeLogDebug('🚀 AJAX切换文档: ' + currentDocId + ' -> ' + newDocId);
+    
+    // 检查是否点击的是当前文档
+    if (newDocId === currentDocId) {
+        safeLogDebug('点击的是当前文档 ' + currentDocId + '，跳过切换');
+        return;
+    }
+    
+    // 🔥 防止重复点击
+    if (window._isSwitchingDocument) {
+        safeLogDebug('⚠️ 已在切换文档中，请稍候');
+        return;
+    }
+    
+    // 🔥 标记切换开始
+    window._isSwitchingDocument = true;
+    
+    // 🔥 第一步：通知同步模块开始文档切换（必须在所有操作之前）
+    if (window.setDocumentSwitching) {
+        window.setDocumentSwitching(true, newDocId);
+        safeLogDebug('🔒 已通知同步模块开始文档切换');
+    }
+    
+    // 显示加载状态
+    safeShowStatusBar('正在加载文档 ' + newDocId + '...');
+    
+    try {
+        // 🔥 第二步：暂停所有同步活动
+        if (typeof window.cleanup === 'function') {
+            window.cleanup();
+            safeLogDebug('✅ 已清理同步模块');
+        }
+        
+        // 🔥 清空所有待发送队列（防止旧文档数据污染）
+        if (window.debugWS && window.debugWS.queue) {
+            const queue = window.debugWS.queue();
+            if (Array.isArray(queue)) {
+                queue.length = 0;
+                safeLogDebug('✅ 清空发送队列');
+            }
+        }
+        
+        if (window.debugWS && window.debugWS.pendingOps) {
+            const pending = window.debugWS.pendingOps();
+            if (Array.isArray(pending)) {
+                pending.length = 0;
+                safeLogDebug('✅ 清空待处理操作');
+            }
+        }
+        // 🔥🔥🔥 新增：清理光标系统
+if (window.CursorSystem && typeof window.CursorSystem.cleanup === 'function') {
+    window.CursorSystem.cleanup();
+    safeLogDebug('✅ 已清理远程光标系统');
+} else if (window.cursorManager && typeof window.cursorManager.cleanup === 'function') {
+    window.cursorManager.cleanup();
+    safeLogDebug('✅ 已清理光标管理器');
+}
+        
+        // 🔥 第三步：获取新文档内容
+        safeLogDebug('📥 请求文档内容: ' + newDocId);
+        
+        const response = await fetch('file_operations.php', {
+            method: 'POST',
+            headers: { 
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Cache-Control': 'no-cache, no-store'
+            },
+            body: 'action=get_document&docid=' + encodeURIComponent(newDocId),
+        });
+
+        if (!response.ok) {
+            throw new Error('HTTP ' + response.status + ': ' + response.statusText);
+        }
+        
+        const responseText = await response.text();
+        
+        if (!responseText || responseText.trim() === '') {
+            throw new Error('服务器返回空响应');
+        }
+        
+        let data;
+        try {
+            data = JSON.parse(responseText);
+        } catch (parseError) {
+            safeLogDebug('❌ JSON解析失败，响应内容: ' + responseText.substring(0, 200));
+            throw new Error('服务器返回了无效的数据格式');
+        }
+
+        if (!data.success) {
+            throw new Error(data.error || '文档加载失败');
+        }
+        
+        safeLogDebug('📄 获取文档成功，长度: ' + (data.content ? data.content.length : 0));
+        
+        // 🔥 第四步：更新全局变量（必须在设置内容之前）
+        setDocId(newDocId);
+        setIsNewDoc(data.is_new_doc);
+        setHasUserClickedEdit(false);
+        
+        // 🔥 第五步：更新地址栏（无刷新）
+        const newUrl = window.location.pathname + '?doc=' + newDocId;
+        history.pushState({ docId: newDocId }, '', newUrl);
+        safeLogDebug('🔗 地址栏已更新: ' + newUrl);
+        
+        // 🔥 第六步：设置编辑器内容（使用同步保护）
+        // 临时禁用同步检测
+        const originalDetectAndSyncChanges = window.detectAndSyncChanges;
+        if (originalDetectAndSyncChanges) {
+            window.detectAndSyncChanges = function(source) {
+                safeLogDebug('🚫 文档切换中，跳过同步检测: ' + source);
+            };
+        }
+        
+        // 设置编辑器内容
+        const setSuccess = safeSetEditorContent(data.content);
+        
+        if (!setSuccess) {
+            throw new Error('无法设置编辑器内容');
+        }
+        
+        // 🔥 第七步：更新书架高亮
+        updateBookshelfHighlight(newDocId);
+        
+        // 🔥 第八步：更新锁定遮罩状态
+        updateLockOverlay(data.is_new_doc);
+        
+        // 🔥 第九步：恢复同步检测
+        if (originalDetectAndSyncChanges) {
+            window.detectAndSyncChanges = originalDetectAndSyncChanges;
+        }
+        
+        // 🔥 第十步：重新初始化同步模块
+        if (typeof window.initSync === 'function') {
+            safeLogDebug('🔄 重新初始化同步模块');
+            
+            // 等待编辑器内容完全设置
+            setTimeout(() => {
+                try {
+                    // 确保 sessionid 重置（强制重新获取）
+                    if (window.sessionid !== undefined) {
+                        window.sessionid = -1;
+                        safeLogDebug('🆔 重置 sessionid 为 -1');
+                    }
+                    
+                    window.initSync({ 
+                        docid: newDocId, 
+                        initialContent: data.content,
+                        vditor: safeGetVditorInstance()
+                    });
+                    
+                    safeLogDebug('✅ 同步模块重新初始化完成');
+                    
+                       // 🔥🔥🔥 新增：重新初始化光标系统
+            if (window.CursorSystem && typeof window.CursorSystem.init === 'function') {
+                // 延迟初始化，确保编辑器完全准备就绪
+                setTimeout(() => {
+                    window.CursorSystem.init({
+                        localSessionId: window.sessionid || -1
+                    });
+                    safeLogDebug('✅ 远程光标系统重新初始化');
+                }, 300);
+            }
+                    
+                } catch (error) {
+                    safeLogDebug('❌ 同步模块初始化失败: ' + error.message);
+                }
+                
+                // 🔥 延迟恢复切换状态，确保同步模块完全初始化
+                setTimeout(() => {
+                    window._isSwitchingDocument = false;
+                    if (window.setDocumentSwitching) {
+                        window.setDocumentSwitching(false);
+                        safeLogDebug('🔓 已通知同步模块切换完成');
+                    }
+                }, 300);
+            }, 200);
+        } else {
+            // 🔥 如果没有同步模块，立即恢复切换状态
+            window._isSwitchingDocument = false;
+            if (window.setDocumentSwitching) {
+                window.setDocumentSwitching(false);
+                safeLogDebug('🔓 已通知同步模块切换完成（无同步模块）');
+            }
+        }
+        
+        // 🔥 第十一步：更新 UI 状态
+        if (typeof window.resetEditorState === 'function') {
+            window.resetEditorState();
+        }
+        
+        safeShowStatusBar('文档加载完成: ' + newDocId);
+        safeLogDebug('✅ 文档切换成功: ' + newDocId + ', isNewDoc: ' + data.is_new_doc);
+        
+        // 🔥 自动隐藏状态栏
+        setTimeout(function() {
+            safeHideStatusBar();
+        }, 1500);
+        
+    } catch (error) {
+        safeLogDebug('❌ 文档切换失败: ' + error.message);
+        safeShowStatusBar('加载失败: ' + error.message);
+        
+        // 🔥 恢复切换状态（错误情况）
+        window._isSwitchingDocument = false;
+        if (window.setDocumentSwitching) {
+            window.setDocumentSwitching(false);
+            safeLogDebug('🔓 错误恢复：已通知同步模块切换完成');
+        }
+        
+        // 🔥 恢复同步检测（如果有）
+        if (window._originalDetectAndSyncChanges) {
+            window.detectAndSyncChanges = window._originalDetectAndSyncChanges;
+            delete window._originalDetectAndSyncChanges;
+        }
+        
+        // 🔥 回退到页面跳转
+        setTimeout(function() {
+            safeLogDebug('🔄 AJAX 失败，回退到页面跳转');
+            window.location.href = '?doc=' + newDocId;
+        }, 2000);
+        
+        return;
+    }
+}
+
+/**
+ * 🔒 更新编辑器锁定遮罩状态
+ * @param {boolean} isNewDoc - 是否为新文档
+ */
+function updateLockOverlay(isNewDoc) {
+    const lockOverlay = document.getElementById('editor-lock-overlay');
+    const modeToggle = document.getElementById('mode-toggle');
+    const vditor = safeGetVditorInstance();
+    
+    if (!lockOverlay || !modeToggle || !vditor) {
+        safeLogDebug('⚠️ 锁定遮罩元素未找到，跳过更新');
+        return;
+    }
+    
+    if (isNewDoc) {
+        lockOverlay.classList.remove('hidden');
+        if (typeof vditor.disabled === 'function') {
+            vditor.disabled();
+        }
+        modeToggle.innerHTML = '🔓 解锁';
+        modeToggle.style.background = '#4CAF50';
+        
+        // 更新全局编辑模式状态
+        if (typeof window.isEditMode !== 'undefined') {
+            window.isEditMode = false;
+        }
+        if (typeof isEditMode !== 'undefined') {
+            isEditMode = false;
+        }
+        
+        safeLogDebug('✅ 新文档已锁定');
+    } else {
+        lockOverlay.classList.add('hidden');
+        if (typeof vditor.enable === 'function') {
+            vditor.enable();
+        }
+        modeToggle.innerHTML = '🔒 锁定';
+        modeToggle.style.background = 'var(--button-bg)';
+        
+        // 更新全局编辑模式状态
+        if (typeof window.isEditMode !== 'undefined') {
+            window.isEditMode = true;
+        }
+        if (typeof isEditMode !== 'undefined') {
+            isEditMode = true;
+        }
+        
+        safeLogDebug('✅ 已编辑文档已解锁');
+    }
+}
+
+/**
+ * 🎨 更新书架高亮功能
+ * @param {string} activeDocId - 当前激活的文档ID
+ */
+function updateBookshelfHighlight(activeDocId) {
+    const links = document.querySelectorAll('.bookshelf-link');
+    let updatedCount = 0;
+
+    links.forEach(function(link) {
+        const linkDocId = link.getAttribute('data-docid');
+        if (linkDocId === activeDocId) {
+            link.classList.add('active');
+            updatedCount++;
+        } else {
+            link.classList.remove('active');
+        }
+    });
+
+    safeLogDebug('📚 书架高亮已更新: ' + activeDocId + ', 影响 ' + updatedCount + ' 个链接');
+}
+
+/**
+ * 📚 AJAX 更新书架内容功能
+ */
+async function updateBookshelf() {
+    safeLogDebug('开始更新书架内容');
+
+    try {
+        const response = await fetch('file_operations.php', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: 'action=get_bookshelf'
+        });
+
+        if (!response.ok) {
+            throw new Error('HTTP ' + response.status + ': ' + response.statusText);
+        }
+
+        const html = await response.text();
+        const bookshelfPanel = document.getElementById('bookshelf-panel');
+
+        if (bookshelfPanel) {
+            bookshelfPanel.innerHTML = html;
+            safeLogDebug('✅ 书架内容已更新');
+
+            const currentDocId = getDocId();
+            if (currentDocId) {
+                updateBookshelfHighlight(currentDocId);
+            }
+
+            bindBookshelfEvents();
+
+        } else {
+            safeLogDebug('⚠️ 未找到书架面板元素');
+        }
+
+    } catch (error) {
+        safeLogDebug('❌ 更新书架失败: ' + error.message);
+    }
+}
+
+/**
+ * 🏷️ 优化后的文档编辑状态标记功能（无页面刷新）
+ */
+async function markDocumentAsEditedAjax() {
+    if (getHasUserClickedEdit()) {
+        safeLogDebug('文档已经被标记过，跳过重复操作');
+        return;
+    }
+
+    if (!getIsNewDoc()) {
+        safeLogDebug('文档不是新文档，跳过标记操作');
+        return;
+    }
+
+    const currentDocId = getDocId();
+    safeLogDebug('用户点击编辑按钮，开始 AJAX 标记文档为已编辑状态: ' + currentDocId);
+    setHasUserClickedEdit(true);
+    safeShowStatusBar('正在标记文档...');
+
+    try {
+        const response = await fetch('file_operations.php', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: 'action=mark_edited&docid=' + encodeURIComponent(currentDocId)
+        });
+
+        const responseText = await response.text();
+        safeLogDebug('标记文档服务器响应: ' + responseText);
+        
+        let data;
+        try {
+            data = JSON.parse(responseText);
+        } catch (parseError) {
+            if (responseText.indexOf('success') !== -1) {
+                data = { success: true };
+            } else {
+                data = { success: false, error: responseText };
+            }
+        }
+
+        if (data.success) {
+            setIsNewDoc(false);
+            safeShowStatusBar('文档已标记为编辑状态');
+
+            // 更新锁定状态
+            updateLockOverlay(false);
+            
+            // 发送同步消息
+            if (typeof window.sendJoinReliable === 'function') {
+                window.sendJoinReliable();
+            }
+
+            // 更新书架
+            await updateBookshelf();
+            safeLogDebug('✅ 文档标记完成，书架已更新');
+
+        } else {
+            safeShowStatusBar('标记失败: ' + (data.error || '未知错误'));
+            setHasUserClickedEdit(false);
+            safeLogDebug('❌ 标记文档失败: ' + (data.error || '未知错误'));
+        }
+
+    } catch (error) {
+        safeLogDebug('❌ 标记文档 AJAX 请求失败: ' + error.message);
+        safeShowStatusBar('标记文档失败: ' + error.message);
+        setHasUserClickedEdit(false);
+    }
+}
+
+/**
+ * 🎧 绑定书架事件监听器
+ */
+function bindBookshelfEvents() {
+    const bookshelfLinks = document.querySelectorAll('.bookshelf-link');
+    safeLogDebug('正在绑定书架事件，共 ' + bookshelfLinks.length + ' 个链接');
+
+    bookshelfLinks.forEach(function(link) {
+        link.removeEventListener('click', handleBookshelfClick);
+        link.addEventListener('click', handleBookshelfClick);
+    });
+}
+
+/**
+ * 📖 处理书架链接点击事件
+ * @param {Event} event - 点击事件对象
+ */
+function handleBookshelfClick(event) {
+    const link = event.currentTarget;
+    const targetDocId = link.getAttribute('data-docid');
+
+    if (!targetDocId) {
+        safeLogDebug('书架链接缺少 data-docid 属性，跳过');
+        return;
+    }
+
+    safeLogDebug('📚 书架链接被点击: ' + targetDocId);
+    switchDocumentAjax(event, targetDocId);
+}
+
+/**
+ * 🔄 处理浏览器前进后退按钮
+ * @param {PopStateEvent} event - 浏览器历史状态变化事件
+ */
+function handlePopState(event) {
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlDocId = urlParams.get('doc');
+    const currentDocId = getDocId();
+
+    safeLogDebug('浏览器历史状态变化: urlDocId=' + urlDocId + ', currentDocId=' + currentDocId);
+
+    if (urlDocId && urlDocId !== currentDocId) {
+        safeLogDebug('通过浏览器导航切换文档: ' + currentDocId + ' -> ' + urlDocId);
+        const mockEvent = {
+            preventDefault: function() {},
+            currentTarget: null
+        };
+        switchDocumentAjax(mockEvent, urlDocId);
+    }
+}
+
+/**
+ * 🔄 修复：重新初始化编辑器状态
+ */
+function resetEditorState() {
+    const vditor = safeGetVditorInstance();
+    
+    if (!vditor) {
+        safeLogDebug('⚠️ Vditor 实例未找到，无法重置编辑器状态');
+        return;
+    }
+    
+    if (typeof vditor.focus === 'function') {
+        vditor.focus();
+    }
+    
+    safeLogDebug('✅ 编辑器状态已重置');
+}
+
+/**
+ * 🚀 AJAX 模块初始化函数
+ */
+function initAjaxModule() {
+    safeLogDebug('开始初始化 AJAX 模块（Vditor 适配版）');
+
+    const vditorCheckInterval = setInterval(() => {
+        if (isVditorReady()) {
+            clearInterval(vditorCheckInterval);
+            safeLogDebug('✅ Vditor 已准备就绪');
+            
+            bindBookshelfEvents();
+            window.addEventListener('popstate', handlePopState);
+            
+            safeLogDebug('✅ AJAX 模块初始化完成');
+        }
+    }, 100);
+    
+    setTimeout(() => {
+        if (!isVditorReady()) {
+            clearInterval(vditorCheckInterval);
+            safeLogDebug('⚠️ Vditor 初始化超时，AJAX 功能可能不可用');
+        }
+    }, 5000);
+
+    // 导出函数
+    window.switchDocumentAjax = switchDocumentAjax;
+    window.updateBookshelf = updateBookshelf;
+    window.markDocumentAsEditedAjax = markDocumentAsEditedAjax;
+    window.updateBookshelfHighlight = updateBookshelfHighlight;
+    window.safeSetEditorContent = safeSetEditorContent;
+    window.safeGetEditorContent = safeGetEditorContent;
+    window.resetEditorState = resetEditorState;
+    window.updateLockOverlay = updateLockOverlay;
+    
+    return {
+        switchDocument: switchDocumentAjax,
+        updateBookshelf: updateBookshelf,
+        markDocumentAsEdited: markDocumentAsEditedAjax,
+        updateHighlight: updateBookshelfHighlight,
+        bindEvents: bindBookshelfEvents,
+        setEditorContent: safeSetEditorContent,
+        getEditorContent: safeGetEditorContent,
+        resetEditorState: resetEditorState,
+        updateLockOverlay: updateLockOverlay
+    };
+}
+
+/**
+ * 🔄 替换原有的 markDocumentAsEdited 函数
+ */
+document.addEventListener('DOMContentLoaded', function() {
+    setTimeout(function() {
+        if (typeof window.markDocumentAsEdited === 'function') {
+            safeLogDebug('替换原有的 markDocumentAsEdited 函数为 AJAX 版本');
+            window.markDocumentAsEdited = markDocumentAsEditedAjax;
+        }
+
+        const ajaxModule = initAjaxModule();
+        window.ajaxModule = ajaxModule;
+
+        safeLogDebug('✅ AJAX 模块加载完成，Vditor 无刷新切换功能已启用');
+
+    }, 100);
+});
+
+// 浏览器兼容性检查
+if (typeof fetch === 'undefined') {
+    console.warn('⚠️ 当前浏览器不支持 fetch API，AJAX 功能可能无法正常工作');
+}
+
+if (typeof JSON === 'undefined') {
+    console.warn('⚠️ 当前浏览器不支持 JSON，AJAX 功能无法正常工作');
+}
+
+// 🔥 导出调试函数
+window.debugAjax = {
+    getCurrentState: function() {
+        return {
+            docId: getDocId(),
+            isNewDoc: getIsNewDoc(),
+            hasUserClickedEdit: getHasUserClickedEdit(),
+            isSwitching: !!window._isSwitchingDocument,
+            vditorReady: isVditorReady()
+        };
+    },
+    forceSwitch: function(docId) {
+        const mockEvent = {
+            preventDefault: function() {},
+            currentTarget: null
+        };
+        switchDocumentAjax(mockEvent, docId);
+    },
+    reloadBookshelf: function() {
+        updateBookshelf();
+    }
+};

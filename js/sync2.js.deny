@@ -1,0 +1,2473 @@
+/**
+ * WebSocket 同步系统 - Vditor 修复完整版
+ * 保留增删改逻辑，改用光标移动保持连接
+ * 🔥 已修复：光标统计准确 + 同步功能正常
+ * 🔥 优化：字符操作缓存300ms/1000B，光标立即发送+3秒心跳
+ * 🔥 修复：文档切换保护机制，防止内容错误覆盖
+ */
+
+let ws;
+let isConnecting = false;
+let intendedConnectGeneration = 0;
+const sendQueue = [];
+let flushTimer = null;
+
+// 🔥 文档切换保护状态
+let isDocumentSwitching = false;
+let switchProtectionEnabled = false;
+let currentDocumentId = null;
+
+// Session ID 管理
+let sessionid = -1;
+window.sessionid=sessionid;
+
+// WebSocket 连接状态管理
+let wsConnectedOnce = false;
+let wsCurrentlyConnected = false;
+let lastSuccessfulConnect = 0;
+
+// 全文同步分片缓冲
+const fullSyncBuffers = new Map();
+
+// 全局变量
+let docid;
+let password;
+let currentVersion = -1;
+let statusText = "WebSocket正在连接...";
+
+// 🔥 优化配置
+const LAZY_SEND_DELAY = 300; // 延迟发送时间
+const MAX_CACHED_OPERATIONS = 30;
+const MAX_CACHED_DATA_SIZE = 1000; // 🔥 修改：最大缓存数据量1000B
+const VERSION_THRESHOLD = 10;
+const PRIME_CYCLE = 97;
+const SESSION_VALID_TIMEOUT = 30000;
+const PASTE_CHUNK_SIZE = 2000;
+const RECONNECT_DELAY = 1000;
+const WS_MAX_SIZE = 4000; // WebSocket最大包大小
+
+// 🔥 光标心跳配置
+const CURSOR_HEARTBEAT_INTERVAL = 3000; // 3秒一次心跳
+const CURSOR_SEND_THROTTLE = 50; // 光标移动节流50ms，防止过于频繁
+const CHUNK_THRESHOLD = 1800; // 🔥 分片阈值1800B
+
+// 状态变量
+let lastContent = '';
+let pendingOperations = [];
+let cachedDataSize = 0; // 缓存数据大小跟踪
+let lazySendTimer = null;
+let isReceivingUpdate = false;
+let remoteCursors = new Map();
+let charCountElement = null;
+let charCountUpdateTimer = null;
+
+// 🔥 光标心跳机制
+let cursorHeartbeatTimer = null;
+let lastCursorHeartbeatTime = 0;
+let lastCursorPosition = null;
+let lastCursorSentTime = 0;
+
+// 🔥 错误计数和恢复机制
+let wsErrorCount = 0;
+let lastErrorTime = 0;
+const MAX_ERRORS_BEFORE_FULL_SYNC = 3;
+const ERROR_RESET_INTERVAL = 30000; // 30秒后重置错误计数
+
+// 性能监控
+const perfStats = {
+    operationCount: 0,
+    totalLatency: 0,
+    startTime: Date.now(),
+    lastReportTime: Date.now(),
+    chunkedOperations: 0,
+    immediateOperations: 0,
+    cursorMovesImmediate: 0, // 立即发送的光标移动
+    cursorMovesHeartbeat: 0,  // 心跳发送的光标移动
+    cacheFlushes: 0,
+    chunkedSends: 0
+};
+
+// 🔥 操作类型定义（与服务器协议保持一致）
+const OperationType = {
+    UNKNOWN: -1,
+    SYNC: 1,      // 全量拉取
+    DROP: 2,      // 全文删除
+    INSERT: 3,    // 增xxx (TYPE)
+    DELETE: 4,    // 删xxx
+    REPLACE: 5,   // 改xxx
+    MOVE: 6       // 移动光标到x
+};
+
+// ==================== 调试日志函数 ====================
+function debugLog(category, message, data = null) {
+    const timestamp = new Date().toISOString().substr(11, 12);
+    console.log(`[${timestamp}][${category}] ${message}`, data || '');
+}
+
+function debugError(category, message, error = null) {
+    const timestamp = new Date().toISOString().substr(11, 12);
+    console.error(`[${timestamp}][${category}] ❌ ${message}`, error || '');
+}
+
+function debugSuccess(category, message, data = null) {
+    const timestamp = new Date().toISOString().substr(11, 12);
+    console.log(`[${timestamp}][${category}] ✅ ${message}`, data || '');
+}
+
+// ==================== 性能监控 ====================
+function logPerf(operation, latency, chunked = false) {
+    perfStats.operationCount++;
+    perfStats.totalLatency += latency;
+
+    if (chunked) {
+        perfStats.chunkedOperations++;
+    } else {
+        perfStats.immediateOperations++;
+    }
+
+    const now = Date.now();
+    if (now - perfStats.lastReportTime > 5000) {
+        const avgLatency = perfStats.totalLatency / perfStats.operationCount;
+        const opsPerSec = (perfStats.operationCount / ((now - perfStats.startTime) / 1000)).toFixed(1);
+        debugLog('Perf', `平均延迟: ${avgLatency.toFixed(1)}ms, 操作数/秒: ${opsPerSec}, 总操作数: ${perfStats.operationCount}`);
+        perfStats.lastReportTime = now;
+    }
+}
+
+// ==================== Cookie 管理 ====================
+function getCookie(name) {
+    let match = document.cookie.match(new RegExp('(^| )' + name + '=([^;]+)'));
+    if (match) return decodeURIComponent(match[2]);
+    return null;
+}
+
+function setCookie(name, value, days) {
+    var expires = "";
+    if (days) {
+        var date = new Date();
+        date.setTime(date.getTime() + (days * 24 * 60 * 60 * 1000));
+        expires = "; expires=" + date.toUTCString();
+    }
+    document.cookie = name + "=" + encodeURIComponent(value) + expires + "; path=/";
+}
+
+function deleteCookie(name) {
+    document.cookie = name + "=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+}
+
+function getPasswordFromCookie() {
+    let password = getCookie('co_write_password_plain');
+    if (!password) {
+        password = getCookie('co_write_password_hash');
+    }
+    return password;
+}
+
+function validatePassword() {
+    const password = getPasswordFromCookie();
+    const loginTime = getCookie('co_write_login_time');
+
+    if (!password) {
+        debugError('Auth', '密码验证失败：未找到密码 Cookie');
+        showPasswordExpiredDialog();
+        return false;
+    }
+
+    if (!loginTime) {
+        debugError('Auth', '密码验证失败：未找到登录时间 Cookie');
+        showPasswordExpiredDialog();
+        return false;
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const loginTimestamp = parseInt(loginTime);
+
+    if (now - loginTimestamp > 86400) {
+        debugError('Auth', '密码验证失败：登录已过期');
+        showPasswordExpiredDialog();
+        return false;
+    }
+
+    debugSuccess('Auth', '密码验证通过');
+    return true;
+}
+
+function showPasswordExpiredDialog() {
+    if (typeof window.showStatusBar === 'function') {
+        window.showStatusBar('会话已过期，即将跳转到登录页面...');
+    }
+
+    setTimeout(() => {
+        const shouldReload = confirm('会话已过期，需要重新登录。点击确定重新登录，点击取消继续（可能无法同步）。');
+        if (shouldReload) {
+            window.location.href = 'index.php?expired=1';
+        }
+    }, 1000);
+}
+
+// ==================== Session ID 管理 ====================
+function determineSessionId() {
+    debugLog('SessionLogic', '开始决定使用的 session_id');
+
+    const cookieSessionId = getCookie("co_write_window.sessionid");
+
+    if (!cookieSessionId || isNaN(parseInt(cookieSessionId))) {
+        debugLog('SessionLogic', '🔄 Cookie中无有效session_id，使用-1获取新ID');
+        window.sessionid = -1;
+        return -1;
+    }
+
+    if (wsCurrentlyConnected && ws && ws.readyState === WebSocket.OPEN) {
+        window.sessionid = parseInt(cookieSessionId);
+        debugLog('SessionLogic', `🟢 WebSocket连接正常，继续使用session_id: ${window.sessionid}`);
+        window.window.sessionid=window.sessionid;
+        return window.sessionid;
+        
+    }
+
+    debugError('SessionLogic', '🔴 WebSocket已断开，清除缓存并重新获取');
+    deleteCookie("co_write_window.sessionid");
+    deleteCookie("co_write_connect_time");
+    window.sessionid = -1;
+    return -1;
+}
+
+function saveSessionIdToCookie(id) {
+    if (id && id !== -1) {
+        setCookie("co_write_window.sessionid", id, 365);
+        setCookie("co_write_connect_time", Date.now(), 365);
+        debugSuccess('SessionLogic', `会话ID已保存到Cookie: ${id}`);
+    }
+}
+
+// ==================== Vditor 实例管理 ====================
+function getEditorContent() {
+    if (vditorInstance && typeof vditorInstance.getValue === 'function') {
+        return vditorInstance.getValue() || '';
+    }
+    debugError('Content', '无法获取 Vditor 内容');
+    return '';
+}
+
+function setEditorContent(content) {
+    if (vditorInstance && typeof vditorInstance.setValue === 'function') {
+        try {
+            vditorInstance.setValue(content || '', false);
+            debugSuccess('Content', `Vditor 内容已设置，长度: ${content ? content.length : 0}`);
+            return true;
+        } catch (error) {
+            debugError('Content', 'Vditor setValue 失败', error);
+            return false;
+        }
+    }
+    debugError('Content', '无法设置 Vditor 内容');
+    return false;
+}
+
+// 🔥 ==================== 基于TreeWalker的光标修复函数 ====================
+/**
+ * 检查光标是否在隐藏标记字符的文本节点内
+ */
+function isCursorInHiddenMarker(range, paragraph) {
+    try {
+        // 获取段落内的所有隐藏标记元素
+        const hiddenMarkers = paragraph.querySelectorAll('.vditor-ir__marker');
+
+        // 检查 range.startContainer 是否是隐藏标记字符的文本节点
+        for (const marker of hiddenMarkers) {
+            // 遍历隐藏标记元素的所有文本子节点
+            const treeWalker = document.createTreeWalker(
+                marker,
+                NodeFilter.SHOW_TEXT,
+                null,
+                false
+            );
+
+            let textNode;
+            while (textNode = treeWalker.nextNode()) {
+                if (textNode === range.startContainer) {
+                    return true;
+                }
+            }
+        }
+
+        // 检查 range.startContainer 是否包含在隐藏标记元素内
+        let currentNode = range.startContainer;
+        while (currentNode && currentNode !== paragraph) {
+            if (currentNode.nodeType === Node.ELEMENT_NODE &&
+                currentNode.classList &&
+                currentNode.classList.contains('vditor-ir__marker')) {
+                return true;
+            }
+            currentNode = currentNode.parentNode;
+        }
+
+        return false;
+    } catch (e) {
+        debugError('Cursor', '检查隐藏标记失败', e);
+        return false;
+    }
+}
+
+/**
+ * 获取段落内隐藏 Markdown 标记的字符偏移量
+ */
+function getHiddenMarkdownOffset(paragraph) {
+    // 查找隐藏的 Markdown 标记元素
+    const hiddenMarker = paragraph.querySelector('.vditor-ir__marker');
+    if (hiddenMarker) {
+        // 获取标记的文本内容
+        const markerText = hiddenMarker.textContent || '';
+        debugLog('Cursor', `隐藏标记文本: "${markerText}", 长度: ${markerText.length}`);
+        return markerText.length;
+    }
+    return 0;
+}
+
+/**
+ * 获取段落内的可见文本节点（排除隐藏标记字符的文本节点）
+ */
+function getVisibleTextNodes(paragraph) {
+    const visibleNodes = [];
+
+    // 获取隐藏标记元素
+    const hiddenMarkers = paragraph.querySelectorAll('.vditor-ir__marker');
+
+    // 使用 TreeWalker 遍历所有文本节点
+    const treeWalker = document.createTreeWalker(
+        paragraph,
+        NodeFilter.SHOW_TEXT,
+        null,
+        false
+    );
+
+    let textNode;
+    while (textNode = treeWalker.nextNode()) {
+        // 检查文本节点是否在隐藏标记内
+        let isHidden = false;
+        for (const marker of hiddenMarkers) {
+            if (marker.contains(textNode)) {
+                isHidden = true;
+                break;
+            }
+        }
+
+        if (!isHidden) {
+            visibleNodes.push(textNode);
+        }
+    }
+
+    return visibleNodes;
+}
+
+// 🔥 修改：统一的getCursorPosition，基于TreeWalker且返回正确位置
+function getCursorPosition() {
+    try {
+        const selection = window.getSelection();
+        if (!selection.rangeCount) {
+            debugLog('Cursor', '没有选区，返回默认位置');
+            return { line: 0, column: 0 };
+        }
+
+        const range = selection.getRangeAt(0);
+        const paragraphs = document.querySelectorAll('pre.vditor-reset p, pre.vditor-reset h1');
+
+        let currentLine = 0;
+
+        for (const paragraph of paragraphs) {
+            if (paragraph.contains(range.startContainer)) {
+                // 计算隐藏标记长度
+                const hiddenMarkdownLength = getHiddenMarkdownOffset(paragraph);
+
+                // 判断光标是否在隐藏标记字符内
+                const isInHiddenMarker = isCursorInHiddenMarker(range, paragraph);
+
+                let column;
+
+                if (isInHiddenMarker) {
+                    // 情况1：光标在隐藏标记字符内
+                    column = range.startOffset;
+                } else {
+                    // 情况2：光标在普通文本内
+                    // 需要计算在可见文本节点中的偏移
+                    const visibleTextNodes = getVisibleTextNodes(paragraph);
+                    let visibleOffset = 0;
+                    let found = false;
+
+                    for (const textNode of visibleTextNodes) {
+                        if (textNode === range.startContainer) {
+                            visibleOffset += range.startOffset;
+                            found = true;
+                            break;
+                        } else if (textNode.contains(range.startContainer)) {
+                            // 如果startContainer在文本节点内部（比如文本节点的子节点）
+                            const nodeRange = document.createRange();
+                            nodeRange.selectNodeContents(textNode);
+                            nodeRange.setEnd(range.startContainer, range.startOffset);
+                            visibleOffset += nodeRange.toString().length;
+                            found = true;
+                            break;
+                        } else {
+                            visibleOffset += textNode.length || 0;
+                        }
+                    }
+
+                    if (!found) {
+                        // 如果没找到，使用range.startOffset作为回退
+                        visibleOffset = range.startOffset;
+                    }
+
+                    column = hiddenMarkdownLength + visibleOffset;
+                }
+
+                debugLog('Cursor', `光标位置: ${currentLine}:${column}, 隐藏长度: ${hiddenMarkdownLength}, 在隐藏内: ${isInHiddenMarker}`);
+                return { line: currentLine, column };
+            }
+            currentLine++;
+        }
+
+        debugLog('Cursor', '光标不在任何段落中，返回末尾');
+        return { line: currentLine, column: 0 };
+
+    } catch (e) {
+        debugError('Cursor', '获取光标位置失败', e);
+        return { line: 0, column: 0 };
+    }
+}
+
+// 🔥 修改：统一的setCursorPosition，基于TreeWalker
+function setCursorPosition(line, column) {
+    try {
+        const paragraphs = document.querySelectorAll('pre.vditor-reset p, pre.vditor-reset h1');
+        if (line >= paragraphs.length) {
+            debugLog('Cursor', `行号超出范围: ${line}, 总段落数: ${paragraphs.length}`);
+
+            // 如果行号超出，设置光标到文档末尾
+            const content = getEditorContent();
+            const lastLine = Math.max(0, paragraphs.length - 1);
+            const lastParagraph = paragraphs[lastLine] || paragraphs[0];
+
+            if (lastParagraph) {
+                const range = document.createRange();
+                const selection = window.getSelection();
+                range.selectNodeContents(lastParagraph);
+                range.collapse(false); // 移动到末尾
+                selection.removeAllRanges();
+                selection.addRange(range);
+
+                if (vditorInstance && typeof vditorInstance.focus === 'function') {
+                    vditorInstance.focus();
+                }
+
+                debugSuccess('Cursor', `设置光标到文档末尾: ${lastLine}:0`);
+                return true;
+            }
+
+            return false;
+        }
+
+        const paragraph = paragraphs[line];
+        const hiddenMarkdownLength = getHiddenMarkdownOffset(paragraph);
+
+        debugLog('Cursor', `设置光标: 目标行=${line}, 目标列=${column}, 隐藏长度=${hiddenMarkdownLength}`);
+
+        // 判断目标位置是否在隐藏标记字符范围内
+        if (column < hiddenMarkdownLength) {
+            // 情况1：设置到隐藏标记字符内
+            const hiddenMarker = paragraph.querySelector('.vditor-ir__marker');
+            if (hiddenMarker && hiddenMarker.firstChild) {
+                const range = document.createRange();
+                const selection = window.getSelection();
+
+                try {
+                    // 设置到隐藏标记字符的文本节点内
+                    range.setStart(hiddenMarker.firstChild, Math.min(column, hiddenMarker.firstChild.length || 0));
+                    range.setEnd(hiddenMarker.firstChild, Math.min(column, hiddenMarker.firstChild.length || 0));
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+
+                    if (vditorInstance && typeof vditorInstance.focus === 'function') {
+                        vditorInstance.focus();
+                    }
+
+                    debugSuccess('Cursor', `光标设置到隐藏标记内 ${line}:${column}`);
+                    return true;
+                } catch (e) {
+                    debugError('Cursor', '无法设置光标到隐藏标记内', e);
+                    // 回退到可见文本
+                }
+            }
+        }
+
+        // 情况2：设置到可见文本内
+        const adjustedColumn = Math.max(0, column - hiddenMarkdownLength);
+
+        // 获取段落的可见文本节点
+        const textNodes = getVisibleTextNodes(paragraph);
+        let currentOffset = 0;
+        let targetNode = null;
+        let targetOffset = 0;
+
+        for (const node of textNodes) {
+            const nodeLength = node.length || 0;
+            if (currentOffset + nodeLength >= adjustedColumn) {
+                targetNode = node;
+                targetOffset = Math.min(adjustedColumn - currentOffset, nodeLength);
+                break;
+            }
+            currentOffset += nodeLength;
+        }
+
+        if (!targetNode && textNodes.length > 0) {
+            // 默认设置到最后一个文本节点的末尾
+            targetNode = textNodes[textNodes.length - 1];
+            targetOffset = targetNode.length || 0;
+        }
+
+        if (targetNode) {
+            const range = document.createRange();
+            const selection = window.getSelection();
+            try {
+                range.setStart(targetNode, Math.min(targetOffset, targetNode.length || 0));
+                range.setEnd(targetNode, Math.min(targetOffset, targetNode.length || 0));
+                selection.removeAllRanges();
+                selection.addRange(range);
+
+                if (vditorInstance && typeof vditorInstance.focus === 'function') {
+                    vditorInstance.focus();
+                }
+
+                debugSuccess('Cursor', `光标设置到 ${line}:${column} (调整后: ${adjustedColumn})`);
+                return true;
+            } catch (e) {
+                debugError('Cursor', '无法设置光标位置', e);
+                return false;
+            }
+        }
+
+        // 如果找不到文本节点，尝试设置到段落末尾
+        if (paragraph.lastChild) {
+            const range = document.createRange();
+            const selection = window.getSelection();
+            range.setStart(paragraph, paragraph.childNodes.length);
+            range.collapse(true);
+            selection.removeAllRanges();
+            selection.addRange(range);
+
+            if (vditorInstance && typeof vditorInstance.focus === 'function') {
+                vditorInstance.focus();
+            }
+
+            debugLog('Cursor', `设置光标到段落末尾: ${line}`);
+            return true;
+        }
+
+        return false;
+
+    } catch (e) {
+        debugError('Cursor', '设置光标位置失败', e);
+        return false;
+    }
+}
+
+function insertAtCursor(before, after) {
+    if (vditorInstance && typeof vditorInstance.insertValue === 'function') {
+        try {
+            flushPendingOperations();
+
+            const selection = window.getSelection();
+            const selectedText = selection.toString();
+
+            const textToInsert = before + selectedText + after;
+            vditorInstance.insertValue(textToInsert);
+
+            debugSuccess('Insert', `光标插入完成: "${before}...${after}"`);
+            return true;
+        } catch (error) {
+            debugError('Insert', '光标插入失败', error);
+        }
+    }
+    return false;
+}
+
+// ==================== 字符统计功能 ====================
+function formatCharCount(count) {
+    if (count < 1000) {
+        return `约${count}字`;
+    } else if (count < 10000) {
+        const thousands = Math.round(count / 100) / 10;
+        return `约${thousands}千字`;
+    } else {
+        const tenThousands = Math.round(count / 1000);
+        return `约${tenThousands}万字`;
+    }
+}
+
+function updateCharCount() {
+    if (!charCountElement) return;
+
+    const text = getEditorContent();
+    const charCount = text.length;
+
+    charCountElement.textContent = formatCharCount(charCount);
+
+    debugLog('CharCount', `字符统计更新: ${charCount}字 -> ${formatCharCount(charCount)}`);
+}
+
+function createCharCountElement() {
+    if (charCountElement) return charCountElement;
+
+    debugLog('CharCount', '开始创建字符统计元素');
+
+    const editorPanel = document.getElementById('editor-panel');
+    if (!editorPanel) {
+        debugError('CharCount', '编辑器面板未找到 (#editor-panel)');
+        return null;
+    }
+
+    let charCountContainer = document.getElementById('char-count-container');
+    if (!charCountContainer) {
+        charCountContainer = document.createElement('div');
+        charCountContainer.id = 'char-count-container';
+        editorPanel.appendChild(charCountContainer);
+        debugLog('CharCount', '字符统计容器已创建并添加到 editor-panel');
+    }
+
+    charCountElement = document.createElement('div');
+    charCountElement.id = 'char-count';
+    charCountContainer.appendChild(charCountElement);
+    charCountElement.textContent = '约0字';
+
+    debugSuccess('CharCount', '字符统计元素创建完成');
+    return charCountElement;
+}
+
+// ==================== 粘贴处理 ====================
+function setupPasteHandler() {
+    if (!vditorInstance || !vditorInstance.vditor || !vditorInstance.vditor.ir) {
+        debugError('Paste', 'Vditor 编辑器元素未找到');
+        return;
+    }
+
+    const element = vditorInstance.vditor.ir.element;
+
+    element.addEventListener('paste', function(e) {
+        const text = e.clipboardData.getData('text/plain');
+
+        if (!text) return;
+
+        debugLog('Paste', `粘贴内容长度: ${text.length}`);
+
+        if (text.length > PASTE_CHUNK_SIZE) {
+            e.preventDefault();
+            handleLongPaste(text);
+        }
+    });
+
+    debugSuccess('Paste', '粘贴处理器已设置');
+}
+
+function handleLongPaste(text) {
+    debugLog('Paste', `长文本粘贴，开始分片，总长度: ${text.length}`);
+
+    if (!vditorInstance) return;
+
+    if (typeof window.showStatusBar === 'function') {
+        window.showStatusBar(`正在粘贴长文本 (${text.length}字)...`);
+    }
+
+    vditorInstance.insertValue(text);
+
+    // 处理同步 - 分片发送
+    const currentContent = getEditorContent();
+    const operations = calculateDiffFast(lastContent, currentContent);
+
+    if (operations.length > 0) {
+        operations.forEach(op => {
+            // 长文本操作直接发送
+            sendImmediateOperation(op.operation, op.line, op.column, op.data);
+        });
+    }
+
+    lastContent = currentContent;
+
+    if (charCountElement) {
+        updateCharCount();
+    }
+
+    if (typeof window.showStatusBar === 'function') {
+        window.showStatusBar('粘贴完成');
+    }
+
+    debugSuccess('Paste', '长文本粘贴完成');
+}
+
+// ==================== 远程光标管理 ====================
+function handleRemoteCursorMove(data) {
+    debugLog('RemoteCursor', `处理远程光标移动: 客户端=${data.session_id}, 位置=${data.line}:${data.column}`);
+
+    if (data.session_id && data.session_id !== window.sessionid) {
+        remoteCursors.set(data.session_id, {
+            line: data.line,
+            column: data.column,
+            timestamp: Date.now()
+        });
+ if (typeof window.CursorSystem !== 'undefined' && window.CursorSystem.handleRemoteCursorMove) {
+            // 这是可选的，不是必须的
+            try {
+                window.CursorSystem.handleRemoteCursorMove(data);
+            } catch (e) {
+                // 即使失败也不影响主要功能
+                debugLog('RemoteCursor', '调用光标系统失败，继续独立运行', e);
+            }
+        }
+
+        debugSuccess('RemoteCursor', `远程光标已更新: ${data.session_id} -> ${data.line}:${data.column}`);
+    }
+}
+
+function updateRemoteCursorDisplay() {
+    const now = Date.now();
+    const CURSOR_TIMEOUT = 30000;
+    let cleanedCount = 0;
+
+    for (const [sessionId, cursor] of remoteCursors.entries()) {
+        if (now - cursor.timestamp > CURSOR_TIMEOUT) {
+            remoteCursors.delete(sessionId);
+            cleanedCount++;
+        }
+    }
+
+    if (cleanedCount > 0) {
+        debugLog('RemoteCursor', `清理了 ${cleanedCount} 个过期光标`);
+    }
+}
+
+// ==================== 状态栏更新 ====================
+function updateStatusBar(txt) {
+    statusText = txt;
+    debugLog('Status', `状态更新: ${txt}`);
+    if (typeof window.showStatusBar === 'function') {
+        window.showStatusBar(txt);
+    }
+}
+
+// ==================== 文本位置计算 ====================
+function getLineColumn(text, position) {
+    const lines = text.substring(0, position).split('\n');
+    return {
+        line: lines.length - 1,
+        column: lines[lines.length - 1].length
+    };
+}
+
+function getPositionFromLineColumn(text, line, column) {
+    const lines = text.split('\n');
+    let position = 0;
+
+    for (let i = 0; i < line && i < lines.length; i++) {
+        position += lines[i].length + 1;
+    }
+
+    if (line < lines.length) {
+        position += Math.min(column, lines[line].length);
+    }
+
+    return position;
+}
+
+// ==================== JSON 处理 ====================
+function escapeJsonString(str) {
+    return str.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+}
+
+function unescapeJsonString(str) {
+    return str.replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
+}
+
+// 🔥 计算消息大小（字节）
+function calculateMessageSize(message) {
+    return JSON.stringify(message).length;
+}
+
+// ==================== 版本控制 ====================
+function incrementVersion(version) {
+    return (version % PRIME_CYCLE) + 1;
+}
+
+function versionDifference(v1, v2) {
+    const diff = Math.abs(v1 - v2);
+    return Math.min(diff, PRIME_CYCLE - diff);
+}
+
+// ==================== WebSocket 消息队列 ====================
+function queueMessage(obj) {
+    sendQueue.push(obj);
+}
+
+function serializeMessage(m) {
+    return (typeof m === 'string') ? m : JSON.stringify(m);
+}
+
+function flushQueue(currentWS) {
+    if (!currentWS || currentWS.readyState !== WebSocket.OPEN) {
+        return;
+    }
+
+    while (sendQueue.length) {
+        const m = sendQueue.shift();
+        try {
+            const serialized = serializeMessage(m);
+
+            // 检查消息大小
+            if (serialized.length > WS_MAX_SIZE) {
+                debugError('WS', `消息过大: ${serialized.length}字节，超过限制 ${WS_MAX_SIZE}字节`);
+                continue;
+            }
+
+            currentWS.send(serialized);
+        } catch (e) {
+            sendQueue.unshift(m);
+            break;
+        }
+    }
+}
+
+// 🔥🔥🔥 优化：立即发送操作（修复文档切换保护）
+function sendImmediateOperation(operation, line, column, data = "") {
+    const startTime = Date.now();
+    
+    // 🔥 检查是否正在切换文档 - 特殊处理：允许SYNC和MOVE操作
+    if (isDocumentSwitching) {
+        // 允许的操作类型：SYNC(1)和MOVE(6)
+        if (operation !== OperationType.SYNC && operation !== OperationType.MOVE) {
+            debugLog('Switch', `文档切换中，跳过操作: ${operation}`);
+            return;
+        }
+        debugLog('Switch', `文档切换中，允许特殊操作: ${operation}`);
+    }
+    
+    // 🔥 检查文档ID是否匹配 - 但SYNC操作可能用于获取新文档内容
+    if (docid !== currentDocumentId && operation !== OperationType.SYNC) {
+        debugError('Sync', `文档ID不匹配！期望: ${currentDocumentId}, 实际: ${docid}, 操作: ${operation}`);
+        return;
+    }
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+        queueMessage({
+            password, session_id: window.sessionid, version: currentVersion,
+            docid, operation, line, column, data: escapeJsonString(data)
+        });
+        return;
+    }
+    
+    const message = {
+        password: password,
+        session_id: window.sessionid,
+        version: currentVersion,
+        docid: docid,
+        operation: operation,
+        line: line,
+        column: column,
+        data: escapeJsonString(data),
+        page: 0,
+        offset: 0
+    };
+    
+    // 🔥 检查消息大小，超过1800B进行分片
+    const messageSize = calculateMessageSize(message);
+    
+    if (messageSize > CHUNK_THRESHOLD) {
+        debugLog('Chunk', `消息过大(${messageSize}字节)，进行分片处理`);
+        sendChunkedOperation(operation, line, column, data);
+        return;
+    }
+    
+    try {
+        ws.send(JSON.stringify(message));
+        
+        // 🔥 只有非SYNC操作才增加版本号
+        if (operation !== OperationType.SYNC) {
+            currentVersion = incrementVersion(currentVersion);
+        }
+        
+        const latency = Date.now() - startTime;
+        logPerf(operation, latency);
+        
+        if (latency > 50) {
+            debugLog('Perf', `发送延迟较高: ${latency}ms, 操作: ${operation}`);
+        }
+    } catch (e) {
+        sendQueue.push(message);
+    }
+}
+
+// 🔥 分片发送大操作
+function sendChunkedOperation(operation, line, column, data = "") {
+    const MAX_CHUNK_SIZE = 1500; // 每个分片最大1500B
+    const escapedData = escapeJsonString(data);
+    
+    if (escapedData.length <= MAX_CHUNK_SIZE) {
+        sendImmediateOperation(operation, line, column, data);
+        return;
+    }
+    
+    debugLog('Chunk', `开始分片操作: 操作=${operation}, 数据长度=${data.length}, 转义后=${escapedData.length}`);
+    
+    // 计算分片数量
+    const chunkCount = Math.ceil(escapedData.length / MAX_CHUNK_SIZE);
+    const startTime = Date.now();
+    perfStats.chunkedSends++;
+    
+    // 顺序发送分片
+    const sendChunk = (index) => {
+        if (index >= chunkCount) {
+            // 所有分片发送完成
+            if (operation !== OperationType.SYNC) {
+                currentVersion = incrementVersion(currentVersion);
+            }
+            const latency = Date.now() - startTime;
+            logPerf(operation, latency, true);
+            debugLog('Chunk', `分片发送完成: ${chunkCount}片`);
+            return;
+        }
+        
+        const offset = index * MAX_CHUNK_SIZE;
+        const chunk = escapedData.substring(offset, offset + MAX_CHUNK_SIZE);
+        const moreSlice = (index === chunkCount - 1) ? 0 : 1;
+        
+        const message = {
+            password: password,
+            session_id: window.sessionid,
+            version: currentVersion,
+            docid: docid,
+            operation: operation,
+            line: line,
+            column: column,
+            data: chunk,
+            page: 0,
+            offset: offset,
+            more_slice: moreSlice
+        };
+        
+        // 使用指数退避策略发送分片
+        const retryDelay = Math.min(1000, 50 * Math.pow(2, index));
+        
+        setTimeout(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify(message));
+                    debugLog('Chunk', `分片 ${index+1}/${chunkCount} 已发送, 大小: ${chunk.length}`);
+                    
+                    // 发送下一片
+                    sendChunk(index + 1);
+                } catch (e) {
+                    debugError('Chunk', `分片发送失败: ${index+1}/${chunkCount}`, e);
+                    // 重试当前分片
+                    setTimeout(() => sendChunk(index), 100);
+                }
+            } else {
+                debugError('Chunk', 'WebSocket连接断开，分片发送终止');
+            }
+        }, retryDelay);
+    };
+    
+    // 开始发送第一个分片
+    sendChunk(0);
+}
+
+// 🔥 文档切换状态管理函数
+function setDocumentSwitching(status, newDocId = null) {
+    isDocumentSwitching = status;
+    if (newDocId) {
+        currentDocumentId = newDocId;
+        docid = newDocId; // 同步更新全局变量
+        debugLog('Switch', `设置切换状态: ${status}, 文档ID: ${newDocId}`);
+    } else {
+        debugLog('Switch', `设置切换状态: ${status}`);
+    }
+    
+    // 如果切换完成，重置保护标志
+    if (!status) {
+        setTimeout(() => {
+            switchProtectionEnabled = false;
+            debugLog('Switch', '文档切换完成，保护解除');
+        }, 500);
+    }
+}
+
+// 🔥 导出给 ajax.js 使用
+window.setDocumentSwitching = setDocumentSwitching;
+
+function sendMessage(message) {
+    const jsonMessage = JSON.stringify(message);
+    
+    // 检查消息大小
+    if (jsonMessage.length > WS_MAX_SIZE) {
+        debugError('WS', `消息过大: ${jsonMessage.length}字节，超过限制 ${WS_MAX_SIZE}字节`);
+        return;
+    }
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+        queueMessage(message);
+        return;
+    }
+
+    try {
+        ws.send(jsonMessage);
+        flushQueue(ws);
+    } catch (e) {
+        queueMessage(message);
+    }
+}
+
+function sendJoinReliable() {
+    const message = {
+        type: "join",
+        password: password,
+        session_id: window.sessionid,
+        docid: docid,
+        version: currentVersion,
+        timestamp: Date.now()
+    };
+
+    sendMessage(message);
+}
+
+// ==================== 分片缓冲与组装 ====================
+function resetFullSyncBuffer(targetDocId) {
+    const buf = fullSyncBuffers.get(targetDocId);
+    if (buf && buf.timer) clearTimeout(buf.timer);
+    fullSyncBuffers.delete(targetDocId);
+}
+
+function assembleFullSync(targetDocId) {
+    const buf = fullSyncBuffers.get(targetDocId);
+    if (!buf || buf.fragments.length === 0) return;
+
+    const fragments = [...buf.fragments].sort((a, b) => a.offset - b.offset);
+    const content = fragments.map(f => f.data).join('');
+
+    if (targetDocId !== docid) {
+        debugLog('Sync', `忽略非当前文档的同步数据: ${targetDocId} != ${docid}`);
+        return;
+    }
+
+    isReceivingUpdate = true;
+    setEditorContent(content);
+    lastContent = content;
+
+    if (buf.version !== undefined) {
+        currentVersion = buf.version;
+    }
+
+    updateStatusBar('同步完成');
+
+    setTimeout(() => {
+        isReceivingUpdate = false;
+    }, 10);
+
+    resetFullSyncBuffer(targetDocId);
+}
+
+function handleFullSyncFragment(data) {
+    const targetDocId = data.docid || docid;
+    const chunk = unescapeJsonString(data.data || "");
+    const offset = typeof data.offset === 'number' ? data.offset : 0;
+    const moreSlice = data.more_slice;
+
+    let buf = fullSyncBuffers.get(targetDocId);
+    if (!buf) {
+        buf = { fragments: [], timer: null, version: data.version, lastMoreSlice: moreSlice };
+        fullSyncBuffers.set(targetDocId, buf);
+    }
+
+    const existingIndex = buf.fragments.findIndex(f => f.offset === offset);
+    if (existingIndex >= 0) {
+        buf.fragments[existingIndex] = { offset, data: chunk };
+    } else {
+        buf.fragments.push({ offset, data: chunk });
+    }
+
+    buf.version = data.version;
+    buf.lastMoreSlice = moreSlice;
+
+    if (buf.timer) clearTimeout(buf.timer);
+
+    if (moreSlice === 0 || moreSlice === undefined) {
+        buf.timer = setTimeout(() => assembleFullSync(targetDocId), 30);
+    } else {
+        buf.timer = setTimeout(() => assembleFullSync(targetDocId), 800);
+    }
+}
+
+function sendSyncRequest() {
+    resetFullSyncBuffer(docid);
+
+    const currentSessionId = determineSessionId();
+
+    const message = {
+        password: password,
+        session_id: currentSessionId,
+        version: currentVersion,
+        docid: docid,
+        operation: OperationType.SYNC,
+        line: 0,
+        column: 0,
+        data: "",
+        page: 0,
+        offset: 0
+    };
+
+    sendMessage(message);
+    updateStatusBar("正在请求全文同步...");
+}
+
+function sendOperation(operation, line, column, data = "") {
+    const message = {
+        password: password,
+        session_id: window.sessionid,
+        version: currentVersion,
+        docid: docid,
+        operation: operation,
+        line: line,
+        column: column,
+        data: escapeJsonString(data),
+        page: 0,
+        offset: 0
+    };
+
+    sendMessage(message);
+    currentVersion = incrementVersion(currentVersion);
+}
+
+// 🔥 ==================== 光标心跳机制 ====================
+/**
+ * 检测光标位置变化
+ */
+function checkCursorMovement() {
+    const currentPos = getCursorPosition();
+    
+    if (!lastCursorPosition || 
+        currentPos.line !== lastCursorPosition.line || 
+        currentPos.column !== lastCursorPosition.column) {
+        
+        // 光标位置发生变化，立即发送
+        sendCursorMoveImmediate();
+        lastCursorPosition = currentPos;
+        return true;
+    }
+    
+    return false;
+}
+
+/**
+ * 立即发送光标位置（无延迟）
+ */
+function sendCursorMoveImmediate() {
+    const now = Date.now();
+    
+    // 节流控制：避免过于频繁发送
+    if (now - lastCursorSentTime < CURSOR_SEND_THROTTLE) {
+        return;
+    }
+    
+    const cursorPos = getCursorPosition();
+    
+    const message = {
+        password: password,
+        session_id: window.sessionid,
+        version: currentVersion,
+        docid: docid,
+        operation: OperationType.MOVE,
+        line: cursorPos.line,
+        column: cursorPos.column,
+        data: "",
+        page: 0,
+        offset: 0
+    };
+
+    // 直接发送，不排队
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+            ws.send(JSON.stringify(message));
+            lastCursorSentTime = now;
+            lastCursorHeartbeatTime = now; // 更新心跳时间
+            perfStats.cursorMovesImmediate++;
+            
+            debugLog('Cursor', `立即发送光标位置: ${cursorPos.line}:${cursorPos.column}`);
+        } catch (e) {
+            debugError('Cursor', '发送光标位置失败', e);
+        }
+    }
+    
+    // 重置心跳定时器（确保3秒内至少发送一次）
+    resetCursorHeartbeatTimer();
+}
+
+/**
+ * 光标心跳机制（确保至少3秒发送一次）
+ */
+function startCursorHeartbeat() {
+    if (cursorHeartbeatTimer) {
+        clearTimeout(cursorHeartbeatTimer);
+    }
+    
+    cursorHeartbeatTimer = setTimeout(() => {
+        const now = Date.now();
+        
+        // 检查是否需要发送心跳（距离上次发送超过3秒）
+        if (now - lastCursorHeartbeatTime >= CURSOR_HEARTBEAT_INTERVAL) {
+            // 发送当前光标位置作为心跳
+            const cursorPos = getCursorPosition();
+            
+            const message = {
+                password: password,
+                session_id: window.sessionid,
+                version: currentVersion,
+                docid: docid,
+                operation: OperationType.MOVE,
+                line: cursorPos.line,
+                column: cursorPos.column,
+                data: "",
+                page: 0,
+                offset: 0
+            };
+            
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify(message));
+                    lastCursorHeartbeatTime = now;
+                    perfStats.cursorMovesHeartbeat++;
+                    debugLog('Heartbeat', `发送光标心跳: ${cursorPos.line}:${cursorPos.column}`);
+                } catch (e) {
+                    debugError('Heartbeat', '发送光标心跳失败', e);
+                }
+            }
+        }
+        
+        // 继续下一次检查
+        startCursorHeartbeat();
+    }, 1000); // 每秒检查一次
+}
+
+/**
+ * 重置光标心跳定时器
+ */
+function resetCursorHeartbeatTimer() {
+    if (cursorHeartbeatTimer) {
+        clearTimeout(cursorHeartbeatTimer);
+    }
+    
+    // 计算距离下次需要发送心跳的时间
+    const timeSinceLastHeartbeat = Date.now() - lastCursorHeartbeatTime;
+    const timeToNextHeartbeat = Math.max(0, CURSOR_HEARTBEAT_INTERVAL - timeSinceLastHeartbeat);
+    
+    cursorHeartbeatTimer = setTimeout(() => {
+        // 时间到，发送心跳
+        const cursorPos = getCursorPosition();
+        
+        const message = {
+            password: password,
+            session_id: window.sessionid,
+            version: currentVersion,
+            docid: docid,
+            operation: OperationType.MOVE,
+            line: cursorPos.line,
+            column: cursorPos.column,
+            data: "",
+            page: 0,
+            offset: 0
+        };
+        
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(JSON.stringify(message));
+                lastCursorHeartbeatTime = Date.now();
+                perfStats.cursorMovesHeartbeat++;
+                debugLog('Heartbeat', `定时发送光标心跳: ${cursorPos.line}:${cursorPos.column}`);
+            } catch (e) {
+                debugError('Heartbeat', '定时发送光标心跳失败', e);
+            }
+        }
+        
+        // 继续下一次心跳
+        startCursorHeartbeat();
+    }, timeToNextHeartbeat);
+}
+
+// ==================== 操作缓存和延迟发送 ====================
+function addToPendingOperations(operation) {
+    // 🔥 检查是否正在切换文档
+    if (isDocumentSwitching) {
+        debugLog('Cache', `文档切换中，跳过缓存操作: ${operation.operation}`);
+        return;
+    }
+    
+    pendingOperations.push(operation);
+    
+    // 计算数据大小（转义后的）
+    const operationSize = operation.data ? escapeJsonString(operation.data).length : 0;
+    cachedDataSize += operationSize;
+    
+    debugLog('Cache', `缓存操作: ${operation.operation}, 数据大小: ${operationSize}, 总缓存: ${cachedDataSize}/${MAX_CACHED_DATA_SIZE}`);
+    
+    // 🔥 触发发送条件：
+    // 1. 缓存数据大小达到1000B（新阈值）
+    // 2. 操作是DELETE类型（立即发送）
+    // 3. 缓存时间到300ms
+    if (cachedDataSize >= MAX_CACHED_DATA_SIZE || 
+        operation.operation === OperationType.DELETE) {
+        
+        debugLog('Cache', `触发立即发送: 数据大小=${cachedDataSize}B, 操作类型=${operation.operation}`);
+        flushPendingOperations();
+        return;
+    }
+    
+    // 延迟发送（300ms）
+    if (lazySendTimer) {
+        clearTimeout(lazySendTimer);
+    }
+    
+    lazySendTimer = setTimeout(() => {
+        if (pendingOperations.length > 0) {
+            debugLog('Cache', `延迟发送触发: ${pendingOperations.length}个操作, ${cachedDataSize}B`);
+            flushPendingOperations();
+        }
+    }, LAZY_SEND_DELAY);
+}
+
+function flushPendingOperations() {
+    if (lazySendTimer) {
+        clearTimeout(lazySendTimer);
+        lazySendTimer = null;
+    }
+
+    if (pendingOperations.length === 0) {
+        return;
+    }
+
+    debugLog('Cache', `开始发送缓存操作: ${pendingOperations.length}个, 总大小: ${cachedDataSize}字节`);
+    perfStats.cacheFlushes++;
+
+    const mergedOps = mergePendingOperationsSimple(pendingOperations);
+
+    mergedOps.forEach(op => {
+        // 检查是否需要分片
+        if (op.data && escapeJsonString(op.data).length > 1500) {
+            sendChunkedOperation(op.operation, op.line, op.column, op.data);
+        } else {
+            sendImmediateOperation(op.operation, op.line, op.column, op.data);
+        }
+    });
+
+    pendingOperations = [];
+    cachedDataSize = 0;
+    
+    debugLog('Cache', '缓存已清空');
+}
+
+// 🔥 优化：简化合并算法
+function mergePendingOperationsSimple(operations) {
+    if (operations.length <= 1) {
+        return operations;
+    }
+
+    const merged = [];
+    let currentOp = {...operations[0]};
+    
+    for (let i = 1; i < operations.length; i++) {
+        const nextOp = operations[i];
+        
+        // 检查是否可以合并
+        const canMerge = (
+            currentOp.operation === nextOp.operation &&
+            currentOp.line === nextOp.line &&
+            (currentOp.operation === OperationType.INSERT || 
+             currentOp.operation === OperationType.DELETE)
+        );
+        
+        if (canMerge) {
+            // 检查合并后的数据大小
+            const mergedData = currentOp.data + nextOp.data;
+            const mergedSize = escapeJsonString(mergedData).length;
+            
+            if (mergedSize <= 1500) { // 合并后不超过1.5KB
+                // 检查是否是相邻位置
+                if (currentOp.column + currentOp.data.length === nextOp.column) {
+                    currentOp.data = mergedData;
+                    continue;
+                }
+            }
+        }
+        
+        merged.push(currentOp);
+        currentOp = {...nextOp};
+    }
+    
+    merged.push(currentOp);
+    
+    // 记录合并效果
+    if (merged.length < operations.length) {
+        debugLog('Merge', `操作合并: ${operations.length} → ${merged.length}`);
+    }
+    
+    return merged;
+}
+
+// ==================== 消息处理 ====================
+function handleWsMessage(evt) {
+    try {
+        // 🔥 检查消息是否为空
+        if (!evt.data || evt.data.trim() === '') {
+            debugLog('Receive', '收到空消息，忽略');
+            return;
+        }
+        
+        let data;
+        try {
+            data = JSON.parse(evt.data);
+        } catch (parseError) {
+            debugError('Receive', 'JSON 解析失败', {
+                error: parseError.message,
+                dataPreview: evt.data.substring(0, 100),
+                dataLength: evt.data.length
+            });
+            
+            // 🔥 JSON 解析失败，可能是数据损坏，请求全文同步
+            handleMessageError(parseError);
+            return;
+        }
+
+        if (!data || typeof data.operation === 'undefined') {
+            debugLog('Receive', '消息格式无效，缺少 operation 字段');
+            return;
+        }
+
+        // 🔥 检查消息的docid是否与当前docid一致（除非是SYNC操作）
+        if (data.docid && data.docid !== docid && data.operation !== OperationType.SYNC) {
+            debugLog('Receive', `忽略非当前文档的消息: 当前=${docid}, 消息=${data.docid}, 操作=${data.operation}`);
+            return;
+        }
+
+        // 🔥 检查版本差异，如果差异过大则请求全文同步
+        if (data.version !== undefined && data.operation !== OperationType.SYNC) {
+            const versionDiff = versionDifference(data.version, currentVersion);
+            if (versionDiff > VERSION_THRESHOLD) {
+                debugLog('Version', `版本差异过大: 服务器=${data.version}, 本地=${currentVersion}, 差异=${versionDiff}`);
+                requestFullSyncWithReset();
+                return;
+            }
+        }
+
+        // 忽略来自自己的非SYNC操作
+        if (data.session_id === window.sessionid && data.operation !== OperationType.SYNC) {
+            return;
+        }
+
+        // 更新session_id
+        if (data.session_id !== undefined && window.sessionid === -1) {
+            const newSessionId = parseInt(data.session_id);
+            if (!isNaN(newSessionId)) {
+                window.sessionid = newSessionId;
+                saveSessionIdToCookie(window.sessionid);
+                debugSuccess('Session', `获得新的 session_id: ${window.sessionid}`);
+            }
+        }
+
+        // 🔥 处理服务器错误响应
+        if (data.error) {
+            debugError('Server', `服务器错误: ${data.error}`);
+            if (data.error.includes('version') || data.error.includes('sync')) {
+                requestFullSyncWithReset();
+            }
+            return;
+        }
+
+        switch (data.operation) {
+            case OperationType.SYNC: 
+                handleFullSync(data);
+                break;
+            case OperationType.INSERT:
+                handleRemoteInsert(data);
+                break;
+            case OperationType.DELETE:
+                handleRemoteDelete(data);
+                break;
+            case OperationType.REPLACE: 
+                handleRemoteReplace(data);
+                break;
+            case OperationType.MOVE: 
+                handleRemoteCursorMove(data);
+                break;
+            default:
+                debugLog('Receive', `未知操作类型: ${data.operation}`);
+        }
+
+    } catch (e) {
+        debugError('Receive', '消息处理异常', e);
+        handleMessageError(e);
+    }
+}
+
+function handleFullSync(data) {
+    if (data.page !== undefined || data.offset !== undefined || data.more_slice !== undefined) {
+        handleFullSyncFragment(data);
+        return;
+    }
+
+    if (data.data) {
+        isReceivingUpdate = true;
+
+        const content = unescapeJsonString(data.data);
+        setEditorContent(content);
+        lastContent = content;
+
+        if (data.version !== undefined) {
+            currentVersion = data.version;
+        }
+
+        updateStatusBar('同步完成');
+
+        setTimeout(() => {
+            isReceivingUpdate = false;
+        }, 10);
+    }
+}
+
+// 🔥 处理远程插入操作（增）
+function handleRemoteInsert(data) {
+    if (isReceivingUpdate) return;
+
+    isReceivingUpdate = true;
+
+    const insertText = unescapeJsonString(data.data);
+    const content = getEditorContent();
+    const position = getPositionFromLineColumn(content, data.line, data.column);
+
+    const newValue = content.substring(0, position) + insertText + content.substring(position);
+    
+    setEditorContent(newValue);
+    lastContent = newValue;
+    
+    // 更新字符统计
+    if (charCountElement) {
+        updateCharCount();
+    }
+
+    setTimeout(() => {
+        isReceivingUpdate = false;
+    }, 10);
+}
+
+// 🔥 处理远程删除操作（删）
+function handleRemoteDelete(data) {
+    if (isReceivingUpdate) return;
+
+    isReceivingUpdate = true;
+
+    const deleteLength = data.data.length;
+    const content = getEditorContent();
+    const position = getPositionFromLineColumn(content, data.line, data.column);
+
+    const newValue = content.substring(0, position) + content.substring(position + deleteLength);
+    
+    setEditorContent(newValue);
+    lastContent = newValue;
+    
+    // 更新字符统计
+    if (charCountElement) {
+        updateCharCount();
+    }
+
+    setTimeout(() => {
+        isReceivingUpdate = false;
+    }, 10);
+}
+
+// 🔥 处理远程替换操作（改）
+function handleRemoteReplace(data) {
+    if (isReceivingUpdate) return;
+
+    isReceivingUpdate = true;
+
+    const content = getEditorContent();
+    const position = getPositionFromLineColumn(content, data.line, data.column);
+    
+    // 先删除
+    const deleteLength = data.data.length;
+    const deletedText = content.substring(position, position + deleteLength);
+    
+    // 再插入（替换文本在data.data中）
+    const newValue = content.substring(0, position) + unescapeJsonString(data.data) + content.substring(position + deleteLength);
+    
+    setEditorContent(newValue);
+    lastContent = newValue;
+    
+    // 更新字符统计
+    if (charCountElement) {
+        updateCharCount();
+    }
+
+    setTimeout(() => {
+        isReceivingUpdate = false;
+    }, 10);
+}
+
+// 🔥 设置光标移动监听
+function setupCursorMovementListener() {
+    if (!vditorInstance || !vditorInstance.vditor || !vditorInstance.vditor.ir) {
+        debugError('Cursor', 'Vditor 编辑器元素未找到');
+        return;
+    }
+    
+    const element = vditorInstance.vditor.ir.element;
+    
+    // 监听鼠标点击和拖动
+    element.addEventListener('click', function(e) {
+        setTimeout(() => {
+            checkCursorMovement();
+        }, 10);
+    });
+    
+    element.addEventListener('mousedown', function(e) {
+        element.addEventListener('mousemove', onMouseMove);
+    });
+    
+    element.addEventListener('mouseup', function(e) {
+        element.removeEventListener('mousemove', onMouseMove);
+        checkCursorMovement();
+    });
+    
+    // 鼠标移动时检测光标变化
+    function onMouseMove(e) {
+        checkCursorMovement();
+    }
+    
+    // 监听键盘导航
+    element.addEventListener('keydown', function(e) {
+        const navigationKeys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+        
+        if (navigationKeys.includes(e.key)) {
+            // 键盘移动光标，立即发送
+            setTimeout(() => {
+                sendCursorMoveImmediate();
+            }, 10);
+        }
+    });
+    
+    // 监听输入事件（编辑时可能改变光标位置）
+    element.addEventListener('input', function(e) {
+        setTimeout(() => {
+            sendCursorMoveImmediate();
+        }, 10);
+    });
+    
+    // 监听选择变化（通过键盘或鼠标）
+    document.addEventListener('selectionchange', function(e) {
+        // 节流处理，避免频繁触发
+        if (window.selectionChangeTimer) {
+            clearTimeout(window.selectionChangeTimer);
+        }
+        
+        window.selectionChangeTimer = setTimeout(() => {
+            checkCursorMovement();
+        }, 50);
+    });
+    
+    debugSuccess('Cursor', '光标移动监听已设置');
+}
+
+// ==================== 输入处理 ====================
+function setupInputHandler() {
+    debugLog('Setup', '开始设置 Vditor 输入处理器');
+
+    if (!vditorInstance) {
+        debugError('Setup', 'Vditor 实例未找到');
+        return;
+    }
+
+    lastContent = getEditorContent();
+
+    // 🔥 通用的内容变化检测函数
+    function detectAndSyncChanges(source = 'unknown') {
+        // 🔥 检查是否正在切换文档
+        if (window._isSwitchingDocument || isDocumentSwitching) {
+            debugLog('Change', `文档切换中，跳过同步检测（来源: ${source}）`);
+            return;
+        }
+    
+        if (isReceivingUpdate) {
+            return;
+        }
+
+        const currentContent = getEditorContent();
+        
+        if (currentContent === lastContent) {
+            return;
+        }
+        
+        debugLog('Change', `检测到内容变化，来源: ${source}, 旧长度: ${lastContent.length}, 新长度: ${currentContent.length}`);
+        
+        const operations = calculateDiffFast(lastContent, currentContent);
+        
+        if (operations.length > 0) {
+            debugLog('Change', `生成 ${operations.length} 个同步操作`);
+            
+            operations.forEach(op => {
+                if (op.operation === OperationType.INSERT) {
+                    if (op.data.length > 100) {
+                        sendImmediateOperation(op.operation, op.line, op.column, op.data);
+                    } else {
+                        addToPendingOperations(op);
+                    }
+                } else if (op.operation === OperationType.DELETE) {
+                    addToPendingOperations(op);
+                }
+            });
+        }
+        
+        lastContent = currentContent;
+        
+        // 更新字符统计
+        if (charCountUpdateTimer) {
+            clearTimeout(charCountUpdateTimer);
+        }
+        charCountUpdateTimer = setTimeout(() => {
+            if (charCountElement) {
+                updateCharCount();
+            }
+        }, 500);
+    }
+
+    // 🔥 导出检测函数供外部调用
+    window.detectAndSyncChanges = detectAndSyncChanges;
+
+    if (vditorInstance.vditor && vditorInstance.vditor.ir && vditorInstance.vditor.ir.element) {
+        const element = vditorInstance.vditor.ir.element;
+        
+        // 🔥 监听 input 事件（普通输入）
+        element.addEventListener('input', function(e) {
+            detectAndSyncChanges('input');
+        });
+        
+        // 🔥 监听 keydown 事件（捕获撤销/重做）
+        element.addEventListener('keydown', function(e) {
+            // Ctrl+Z 撤销 或 Ctrl+Shift+Z 重做
+            if (e.ctrlKey && e.key === 'z') {
+                debugLog('Keyboard', `检测到 ${e.shiftKey ? '重做' : '撤销'} 操作`);
+                // 延迟检测，等待 Vditor 完成撤销/重做
+                setTimeout(() => {
+                    detectAndSyncChanges(e.shiftKey ? 'redo' : 'undo');
+                }, 50);
+            }
+            // Ctrl+Y 重做（部分编辑器支持）
+            if (e.ctrlKey && e.key === 'y') {
+                debugLog('Keyboard', '检测到重做操作 (Ctrl+Y)');
+                setTimeout(() => {
+                    detectAndSyncChanges('redo');
+                }, 50);
+            }
+        });
+        
+        debugSuccess('Setup', 'Vditor input 和 keydown 监听已设置');
+    }
+
+    // 🔥 监听 Vditor 的所有模式（IR、WYSIWYG、SV）
+    const vditorElement = document.getElementById('vditor');
+    if (vditorElement) {
+        // 使用 MutationObserver 监听 DOM 变化（作为备用）
+        const observer = new MutationObserver((mutations) => {
+            if (isReceivingUpdate) return;
+            
+            // 检查是否有实质性的内容变化
+            let hasContentChange = false;
+            for (const mutation of mutations) {
+                if (mutation.type === 'characterData' || 
+                    (mutation.type === 'childList' && (mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0))) {
+                    hasContentChange = true;
+                    break;
+                }
+            }
+            
+            if (hasContentChange) {
+                // 使用防抖，避免频繁触发
+                if (window._mutationDebounceTimer) {
+                    clearTimeout(window._mutationDebounceTimer);
+                }
+                window._mutationDebounceTimer = setTimeout(() => {
+                    detectAndSyncChanges('mutation');
+                }, 100);
+            }
+        });
+        
+        observer.observe(vditorElement, {
+            childList: true,
+            subtree: true,
+            characterData: true
+        });
+        
+        debugSuccess('Setup', 'MutationObserver 已设置');
+    }
+
+    debugSuccess('Setup', 'Vditor 输入处理器设置完成');
+}
+
+// 🔥 设置 Vditor 原生回调监听
+function setupVditorCallbacks() {
+    if (!vditorInstance || !vditorInstance.vditor) {
+        debugError('Callback', 'Vditor 实例未准备好');
+        return;
+    }
+    
+    // 🔥 覆盖 Vditor 的 input 回调
+    const originalInput = vditorInstance.vditor.options?.input;
+    
+    if (vditorInstance.vditor.options) {
+        vditorInstance.vditor.options.input = function(value) {
+            // 调用原始回调
+            if (typeof originalInput === 'function') {
+                originalInput(value);
+            }
+            
+            // 🔥 触发同步检测
+            if (!isReceivingUpdate && typeof window.detectAndSyncChanges === 'function') {
+                window.detectAndSyncChanges('vditor-input-callback');
+            }
+        };
+        
+        debugSuccess('Callback', 'Vditor input 回调已覆盖');
+    }
+    
+    // 🔥 监听 Vditor 工具栏操作（撤销、重做等）
+    const toolbar = document.querySelector('.vditor-toolbar');
+    if (toolbar) {
+        toolbar.addEventListener('click', function(e) {
+            const button = e.target.closest('.vditor-toolbar__item');
+            if (button) {
+                const dataType = button.getAttribute('data-type');
+                
+                // 检测撤销、重做、格式化等操作
+                if (['undo', 'redo', 'format', 'bold', 'italic', 'strike', 
+                     'link', 'list', 'ordered-list', 'check', 'quote', 
+                     'line', 'code', 'inline-code', 'table'].includes(dataType)) {
+                    
+                    debugLog('Toolbar', `工具栏操作: ${dataType}`);
+                    
+                    // 延迟检测，等待操作完成
+                    setTimeout(() => {
+                        if (typeof window.detectAndSyncChanges === 'function') {
+                            window.detectAndSyncChanges(`toolbar-${dataType}`);
+                        }
+                    }, 100);
+                }
+            }
+        });
+        
+        debugSuccess('Callback', 'Vditor 工具栏监听已设置');
+    }
+}
+
+// 🔥 优化：更快的 diff 算法
+function calculateDiffFast(oldText, newText) {
+    if (oldText === newText) return [];
+    
+    const operations = [];
+    
+    // 情况1：简单追加
+    if (newText.startsWith(oldText)) {
+        const added = newText.substring(oldText.length);
+        if (added.length > 0) {
+            const pos = getLineColumn(oldText, oldText.length);
+            operations.push({
+                operation: OperationType.INSERT,
+                line: pos.line,
+                column: pos.column,
+                data: added
+            });
+        }
+        return operations;
+    }
+    
+    // 情况2：简单删除末尾
+    if (oldText.startsWith(newText)) {
+        const deleted = oldText.substring(newText.length);
+        if (deleted.length > 0) {
+            const pos = getLineColumn(oldText, newText.length);
+            operations.push({
+                operation: OperationType.DELETE,
+                line: pos.line,
+                column: pos.column,
+                data: deleted
+            });
+        }
+        return operations;
+    }
+    
+    // 情况3：回退到完整算法
+    return calculateDiffFull(oldText, newText);
+}
+
+function calculateDiffFull(oldText, newText) {
+    let i = 0;
+    while (i < oldText.length && i < newText.length && oldText[i] === newText[i]) {
+        i++;
+    }
+
+    let oldEnd = oldText.length;
+    let newEnd = newText.length;
+    while (oldEnd > i && newEnd > i && oldText[oldEnd - 1] === newText[newEnd - 1]) {
+        oldEnd--;
+        newEnd--;
+    }
+
+    const insertPos = getLineColumn(oldText, i);
+    const operations = [];
+
+    if (i < oldEnd) {
+        const deletedText = oldText.substring(i, oldEnd);
+        operations.push({
+            operation: OperationType.DELETE,
+            line: insertPos.line,
+            column: insertPos.column,
+            data: deletedText
+        });
+    }
+
+    if (i < newEnd) {
+        const insertedText = newText.substring(i, newEnd);
+        operations.push({
+            operation: OperationType.INSERT,
+            line: insertPos.line,
+            column: insertPos.column,
+            data: insertedText
+        });
+    }
+
+    return operations;
+}
+
+// ==================== WebSocket 连接 ====================
+function connectWebSocket() {
+    if (!validatePassword()) {
+        return;
+    }
+
+    if (!docid || !password) {
+        return;
+    }
+
+    if (isConnecting && ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
+        return;
+    }
+
+    isConnecting = true;
+    intendedConnectGeneration++;
+    const thisGen = intendedConnectGeneration;
+
+    try {
+        ws = new WebSocket("wss://ch.ani-nya.com/co-write/ws/");
+    } catch (e) {
+        debugError('WS', '创建 WebSocket 失败', e);
+        isConnecting = false;
+        handleConnectionError('create_failed');
+        return;
+    }
+
+    const localWS = ws;
+
+    ws.onopen = function() {
+        if (localWS !== ws || thisGen !== intendedConnectGeneration) {
+            return;
+        }
+
+        debugSuccess('WS', 'WebSocket 连接成功');
+        statusText = "WebSocket已连接";
+        updateStatusBar(statusText);
+        isConnecting = false;
+
+        wsConnectedOnce = true;
+        wsCurrentlyConnected = true;
+        lastSuccessfulConnect = Date.now();
+        // 🔥 连接成功后立即同步window.sessionid
+        window.window.sessionid=window.sessionid;
+        
+        // 🔥 连接成功后重置错误计数
+        wsErrorCount = 0;
+
+        // 🔥 启动光标心跳机制（确保至少3秒发送一次）
+        lastCursorHeartbeatTime = Date.now();
+        startCursorHeartbeat();
+        
+        // 请求全文同步
+        sendSyncRequest();
+
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = setTimeout(() => {
+            flushQueue(ws);
+        }, 10);
+    };
+
+    ws.onclose = function(evt) {
+        if (localWS !== ws) {
+            return;
+        }
+
+        debugLog('WS', `WebSocket 关闭: code=${evt.code}, reason="${evt.reason}", wasClean=${evt.wasClean}`);
+        
+        isConnecting = false;
+        wsCurrentlyConnected = false;
+
+        if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+        
+        if (cursorHeartbeatTimer) {
+            clearTimeout(cursorHeartbeatTimer);
+            cursorHeartbeatTimer = null;
+        }
+
+        // 🔥 检查是否是异常关闭（包括 UTF-8 错误）
+        const isAbnormalClose = !evt.wasClean || 
+                               evt.code === 1002 || // 协议错误
+                               evt.code === 1003 || // 不支持的数据
+                               evt.code === 1007 || // 无效的帧负载数据（UTF-8错误）
+                               evt.code === 1008 || // 策略违规
+                               evt.code === 1009 || // 消息太大
+                               evt.code === 1010 || // 必需的扩展
+                               evt.code === 1011 || // 内部错误
+                               evt.code === 1015;   // TLS 握手失败
+        
+        if (isAbnormalClose) {
+            handleConnectionError(`close_${evt.code}`, evt.reason);
+        } else {
+            statusText = "连接断开，正在重连...";
+            updateStatusBar(statusText);
+            setTimeout(connectWebSocket, RECONNECT_DELAY);
+        }
+    };
+
+    ws.onerror = function(error) {
+        if (localWS !== ws) {
+            return;
+        }
+
+        debugError('WS', 'WebSocket 错误', error);
+        statusText = "连接出错";
+        updateStatusBar(statusText);
+        wsCurrentlyConnected = false;
+        
+        // 🔥 处理连接错误
+        handleConnectionError('error');
+    };
+
+    ws.onmessage = function(evt) {
+        try {
+            handleWsMessage(evt);
+        } catch (e) {
+            debugError('WS', '消息处理异常', e);
+            // 🔥 消息处理异常也可能需要重新同步
+            handleMessageError(e);
+        }
+    };
+}
+
+// 🔥 新增：处理连接错误
+function handleConnectionError(errorType, errorReason = '') {
+    const now = Date.now();
+    
+    // 重置超时的错误计数
+    if (now - lastErrorTime > ERROR_RESET_INTERVAL) {
+        wsErrorCount = 0;
+    }
+    
+    wsErrorCount++;
+    lastErrorTime = now;
+    
+    debugLog('ErrorHandler', `连接错误: 类型=${errorType}, 原因="${errorReason}", 错误计数=${wsErrorCount}/${MAX_ERRORS_BEFORE_FULL_SYNC}`);
+    
+    // 🔥 检查是否是 UTF-8 相关错误
+    const isUtf8Error = errorType.includes('1007') || 
+                        (errorReason && errorReason.toLowerCase().includes('utf'));
+    
+    if (isUtf8Error) {
+        debugError('ErrorHandler', '检测到 UTF-8 错误，将在重连后请求全文同步');
+        statusText = "数据同步错误，正在恢复...";
+        updateStatusBar(statusText);
+        
+        // 🔥 清除本地缓存的操作，防止发送损坏的数据
+        pendingOperations = [];
+        cachedDataSize = 0;
+        
+        // 🔥 清空发送队列
+        sendQueue.length = 0;
+        
+        // 🔥 标记需要全文同步
+        window._needFullSyncOnReconnect = true;
+    }
+    
+    // 根据错误次数决定重连延迟
+    let reconnectDelay = RECONNECT_DELAY;
+    if (wsErrorCount >= MAX_ERRORS_BEFORE_FULL_SYNC) {
+        reconnectDelay = RECONNECT_DELAY * 2;
+        debugLog('ErrorHandler', `错误次数过多，增加重连延迟: ${reconnectDelay}ms`);
+        
+        // 🔥 重置 session，强制获取新的 session_id
+        deleteCookie("co_write_window.sessionid");
+        window.sessionid = -1;
+    }
+    
+    statusText = "连接异常，正在重连...";
+    updateStatusBar(statusText);
+    
+    setTimeout(() => {
+        connectWebSocket();
+        
+        // 🔥 如果标记了需要全文同步，在连接成功后执行
+        if (window._needFullSyncOnReconnect) {
+            setTimeout(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    debugLog('ErrorHandler', '重连成功，请求全文同步以恢复数据一致性');
+                    requestFullSyncWithReset();
+                    window._needFullSyncOnReconnect = false;
+                }
+            }, 500);
+        }
+    }, reconnectDelay);
+}
+
+// 🔥 新增：处理消息解析错误
+function handleMessageError(error) {
+    debugError('MessageError', '消息处理错误', error);
+    
+    // 检查是否是 JSON 解析错误或编码问题
+    const errorStr = error.toString().toLowerCase();
+    const isEncodingError = errorStr.includes('utf') || 
+                           errorStr.includes('encoding') ||
+                           errorStr.includes('json') ||
+                           errorStr.includes('parse');
+    
+    if (isEncodingError) {
+        debugLog('MessageError', '检测到编码/解析错误，请求全文同步');
+        
+        // 延迟请求全文同步，避免频繁请求
+        if (!window._pendingFullSyncRequest) {
+            window._pendingFullSyncRequest = true;
+            
+            setTimeout(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    requestFullSyncWithReset();
+                }
+                window._pendingFullSyncRequest = false;
+            }, 1000);
+        }
+    }
+}
+
+// 🔥 新增：带重置的全文同步请求
+function requestFullSyncWithReset() {
+    debugLog('FullSync', '执行带重置的全文同步');
+    
+    // 清除本地缓存
+    pendingOperations = [];
+    cachedDataSize = 0;
+    currentVersion = -1;
+    
+    // 清除延迟发送定时器
+    if (lazySendTimer) {
+        clearTimeout(lazySendTimer);
+        lazySendTimer = null;
+    }
+    
+    // 重置全文同步缓冲区
+    resetFullSyncBuffer(docid);
+    
+    // 发送同步请求
+    sendSyncRequest();
+    
+    updateStatusBar('正在恢复数据同步...');
+}
+
+// ==================== 初始化和清理 ====================
+async function initSync(config) {
+    debugLog('Init', '开始初始化同步系统（完整修复版）');
+
+    try {
+        docid = config.docid;
+        password = getPasswordFromCookie();
+
+        if (!password) {
+            showPasswordExpiredDialog();
+            return;
+        }
+
+        vditorInstance = config.vditor || window.vditorInstance;
+
+        if (!vditorInstance) {
+            debugError('Init', 'Vditor 实例未找到');
+            return;
+        }
+
+        debugSuccess('Init', 'Vditor 实例已找到');
+
+        // 🔥 初始化当前文档ID
+        currentDocumentId = docid;
+        
+        // 🔥 确保全局有window.sessionid变量
+        if (typeof window.window.sessionid === 'undefined') {
+            window.window.sessionid = -1;
+        }
+        
+        // 🔥 首先同步一次（确保初始状态一致）
+       window.window.sessionid=window.sessionid;
+        
+        determineSessionId();
+        resetFullSyncBuffer(docid);
+
+        if (config.initialContent) {
+            setEditorContent(config.initialContent);
+            lastContent = config.initialContent;
+        }
+
+        createCharCountElement();
+        updateCharCount();
+        
+        setupPasteHandler();
+        
+        // 🔥 设置光标移动监听
+        setupCursorMovementListener();
+        
+        setInterval(updateRemoteCursorDisplay, 5000);
+        
+        // setTimeout(() => {
+        //     if (typeof window.CursorSystem !== 'undefined' && window.CursorSystem.init) {
+        //         window.CursorSystem.init();
+        //         debugSuccess('Init', '光标系统初始化完成');
+        //     }
+        // }, 500);
+
+        updateStatusBar(statusText);
+        connectWebSocket();
+        setupInputHandler();
+        setupVditorCallbacks();
+
+        debugSuccess('Init', '同步系统初始化完成');
+
+    } catch (error) {
+        debugError('Init', '同步系统初始化失败', error);
+    }
+}
+
+function cleanup() {
+    try {
+        // 清理光标心跳定时器
+        if (cursorHeartbeatTimer) {
+            clearTimeout(cursorHeartbeatTimer);
+            cursorHeartbeatTimer = null;
+        }
+        
+        // 清理其他定时器
+        if (lazySendTimer) {
+            clearTimeout(lazySendTimer);
+            lazySendTimer = null;
+        }
+
+        if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
+
+        flushPendingOperations();
+
+        if (ws) {
+            ws.close();
+        }
+
+        remoteCursors.clear();
+
+        wsConnectedOnce = false;
+        wsCurrentlyConnected = false;
+        isConnecting = false;
+
+        resetFullSyncBuffer(docid);
+        
+        if (typeof window.CursorSystem !== 'undefined' && window.CursorSystem.cleanup) {
+            try {
+                window.CursorSystem.cleanup();
+            } catch (e) {
+                debugLog('Cleanup', '光标系统清理失败，继续其他清理', e);
+            }
+        }
+        
+        if (charCountUpdateTimer) {
+            clearTimeout(charCountUpdateTimer);
+            charCountUpdateTimer = null;
+        }
+        
+        if (charCountElement) {
+            charCountElement.remove();
+            charCountElement = null;
+        }
+        
+        // 清理selectionchange定时器
+        if (window.selectionChangeTimer) {
+            clearTimeout(window.selectionChangeTimer);
+        }
+
+        // 🔥 清空所有缓存
+        pendingOperations = [];
+        cachedDataSize = 0;
+        sendQueue.length = 0;
+        
+        // 🔥 重置切换状态
+        isDocumentSwitching = false;
+        switchProtectionEnabled = false;
+        
+        debugSuccess('Cleanup', '清理完成');
+    } catch (error) {
+        debugError('Cleanup', '清理过程中出错', error);
+    }
+}
+
+// ==================== 导出函数 ====================
+window.initSync = initSync;
+window.cleanup = cleanup;
+window.connectWebSocket = connectWebSocket;
+window.flushPendingOperations = flushPendingOperations;
+window.sendJoinReliable = sendJoinReliable;
+window.getEditorContent = getEditorContent;
+window.setEditorContent = setEditorContent;
+window.getCursorPosition = getCursorPosition;
+window.setCursorPosition = setCursorPosition;
+window.insertAtCursor = insertAtCursor;
+window.detectAndSyncChanges = null; // 将在 setupInputHandler 中赋值
+window.triggerSync = function(source) {
+    if (typeof window.detectAndSyncChanges === 'function') {
+        window.detectAndSyncChanges(source || 'manual');
+    }
+};
+
+window.sessionDebug = {
+    validatePassword,
+    getPasswordFromCookie,
+    showPasswordExpiredDialog,
+    determineSessionId,
+    getCurrentSessionId: () => window.sessionid,
+    getConnectionStatus: () => ({
+        wsConnectedOnce,
+        wsCurrentlyConnected,
+        wsState: ws ? ws.readyState : -1,
+        lastSuccessfulConnect
+    })
+};
+
+window.debugWS = {
+    sendMessage,
+    currentVersion: () => currentVersion,
+    pendingOps: () => pendingOperations,
+    remoteCursors: () => remoteCursors,
+    queue: () => sendQueue,
+    perfStats: () => perfStats
+};
+
+window.remoteCursors = remoteCursors;
+window.window.sessionid = window.sessionid;
+
+window.addEventListener('beforeunload', cleanup);
+
+// 🔥 同步调试函数
+window.debugSync = {
+    // 手动触发同步检测
+    triggerSync: function(source) {
+        if (typeof window.detectAndSyncChanges === 'function') {
+            window.detectAndSyncChanges(source || 'debug');
+            console.log('✅ 同步检测已触发');
+        } else {
+            console.log('❌ detectAndSyncChanges 未定义');
+        }
+    },
+    
+    // 查看当前内容状态
+    getContentState: function() {
+        const current = getEditorContent();
+        return {
+            currentLength: current.length,
+            lastContentLength: lastContent.length,
+            isDifferent: current !== lastContent,
+            pendingOperations: pendingOperations.length,
+            cachedDataSize: cachedDataSize
+        };
+    },
+    
+    // 强制同步当前内容
+    forceSync: function() {
+        const current = getEditorContent();
+        if (current !== lastContent) {
+            const operations = calculateDiffFast(lastContent, current);
+            console.log('差异操作:', operations);
+            
+            operations.forEach(op => {
+                sendImmediateOperation(op.operation, op.line, op.column, op.data);
+            });
+            
+            lastContent = current;
+            console.log('✅ 强制同步完成');
+        } else {
+            console.log('内容无变化，无需同步');
+        }
+    },
+    
+    // 查看性能统计
+    getPerfStats: function() {
+        return perfStats;
+    },
+    
+    // 🔥 光标心跳状态
+    getCursorHeartbeatStatus: function() {
+        const now = Date.now();
+        const timeSinceLastHeartbeat = now - lastCursorHeartbeatTime;
+        const timeToNextHeartbeat = Math.max(0, CURSOR_HEARTBEAT_INTERVAL - timeSinceLastHeartbeat);
+        
+        return {
+            lastCursorHeartbeatTime: new Date(lastCursorHeartbeatTime).toISOString(),
+            timeSinceLastHeartbeat: timeSinceLastHeartbeat + 'ms',
+            timeToNextHeartbeat: timeToNextHeartbeat + 'ms',
+            cursorHeartbeatTimerRunning: !!cursorHeartbeatTimer,
+            lastCursorPosition: lastCursorPosition,
+            currentCursorPosition: getCursorPosition(),
+            cursorMovesImmediate: perfStats.cursorMovesImmediate,
+            cursorMovesHeartbeat: perfStats.cursorMovesHeartbeat
+        };
+    },
+    
+    // 手动触发光标发送
+    sendCursorNow: function() {
+        sendCursorMoveImmediate();
+        console.log('✅ 手动发送光标位置');
+    },
+    
+    // 查看心跳统计
+    getHeartbeatStats: function() {
+        return {
+            lastCursorHeartbeatTime: lastCursorHeartbeatTime,
+            cursorMovesImmediate: perfStats.cursorMovesImmediate,
+            cursorMovesHeartbeat: perfStats.cursorMovesHeartbeat,
+            cacheFlushes: perfStats.cacheFlushes,
+            chunkedSends: perfStats.chunkedSends
+        };
+    },
+    
+    // 🔥 文档切换状态
+    getSwitchStatus: function() {
+        return {
+            isDocumentSwitching: isDocumentSwitching,
+            switchProtectionEnabled: switchProtectionEnabled,
+            currentDocumentId: currentDocumentId,
+            docid: docid
+        };
+    }
+};
+
+debugLog('Load', '🔧 同步调试工具已加载');
+debugLog('Load', '🚀 Vditor 同步脚本加载完成（完整修复版）');

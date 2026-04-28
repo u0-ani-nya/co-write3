@@ -1,0 +1,864 @@
+:root {
+    --bg-color: #fff;
+    --text-color: #333;
+    --border-color: #aaa;
+    --sidebar-bg: #f7f7fa;
+    --sidebar-text: #333;
+    --sidebar-border: #eee;
+    --editor-bg: #fff;
+    --button-bg: #f5f5f5;
+    --button-hover: #e0e0e0;
+    --button-text: #333;
+    --statusbar-bg: #222;
+    --statusbar-text: #fff;
+    --shadow-color: rgba(0,0,0,0.1);
+    --selected-bg: #28a745;
+    --selected-text: #000;
+    --primary-color: #007bff;
+    --primary-hover: #0056b3;
+    --form-bg: #f8f8f8;
+    --error-color: #d9534f;
+}
+
+/* 暗黑模式变量 */
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg-color: #181818;
+        --text-color: #fff;
+        --border-color: #444;
+        --sidebar-bg: #222;
+        --sidebar-text: #eee;
+        --sidebar-border: #444;
+        --editor-bg: #181818;
+        --button-bg: #333;
+        --button-hover: #444;
+        --button-text: #eee;
+        --statusbar-bg: #000;
+        --statusbar-text: #fff;
+        --shadow-color: rgba(0,0,0,0.3);
+        --selected-bg: #28a745;
+        --selected-text: #000;
+        --primary-color: #4a90e2;
+        --primary-hover: #357abd;
+        --form-bg: #222;
+        --error-color: #e74c3c;
+    }
+}
+
+/* ================= 基础样式 ================= */
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body { 
+    font-family: "微软雅黑", Arial, sans-serif; 
+    background: var(--bg-color);
+    color: var(--text-color);
+    transition: background-color 0.3s, color 0.3s;
+    height: 100vh;
+    overflow: hidden;
+}
+
+#container { 
+    display: flex; 
+    flex-direction: row; 
+    height: 100vh;
+    position: relative;
+}
+
+
+
+
+
+/* ================= 侧边栏/书架样式 ================= */
+#sidebar-toggle {
+    display: none;
+    position: fixed;
+    top: 16px;
+    left: 16px;
+    z-index: 1001;
+    padding: 8px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--button-bg);
+    color: var(--button-text);
+    cursor: pointer;
+    font-size: 14px;
+    transition: all 0.3s;
+}
+
+#sidebar-toggle:hover {
+    background: var(--button-hover);
+}
+
+#sidebar-toggle .btn-text {
+    display: inline;
+}
+
+#bookshelf-panel { 
+    width: 250px;
+    min-width: 250px;
+    background: var(--sidebar-bg); 
+    border-right: 1px solid var(--sidebar-border); 
+    padding: 16px 8px;
+    color: var(--sidebar-text);
+    overflow-y: auto;
+    height: 100vh;
+    display: block !important;
+}
+
+#bookshelf-panel * {
+    color: var(--sidebar-text) !important;
+}
+
+#bookshelf-panel .selected,
+#bookshelf-panel .active,
+#bookshelf-panel [style*="background-color: #28a745"],
+#bookshelf-panel [style*="background-color:#28a745"] {
+    background-color: var(--selected-bg) !important;
+    color: var(--selected-text) !important;
+}
+
+#bookshelf-panel .selected *,
+#bookshelf-panel .active *,
+#bookshelf-panel [style*="background-color: #28a745"] *,
+#bookshelf-panel [style*="background-color:#28a745"] * {
+    color: var(--selected-text) !important;
+}
+
+/* ================= 编辑器面板样式 ================= */
+#editor-panel { 
+    flex: 1;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+    position: relative;
+}
+
+
+
+/* ================= 编辑器通用样式 ================= */
+
+
+
+
+.controls-top {
+    display: flex;
+    gap: 25px;
+    left:10px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 0;
+}
+
+.editor-controls{
+    position:relative;
+    left:58px;
+    
+}
+
+/* 模式切换按钮 */
+#mode-toggle {
+    padding: 8px 16px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--button-bg);
+    color: var(--button-text);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: all 0.3s ease;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+#mode-toggle:hover {
+    background: var(--button-hover);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px var(--shadow-color);
+}
+
+/* 退出按钮 */
+#logout-btn {
+    padding: 5px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+    transition: all 0.3s ease;
+    background: var(--button-bg);
+    color: var(--button-text);
+}
+
+#logout-btn:hover {
+    background: var(--button-hover);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px var(--shadow-color);
+}
+
+/* ================= 工具栏样式 ================= */
+
+@keyframes slideDown {
+    from {
+        opacity: 0;
+        transform: translateY(-10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.toolbar-group {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    padding: 4px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.05);
+    margin-right: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+    .toolbar-group {
+        background: rgba(255, 255, 255, 0.1);
+    }
+}
+
+/* ================= 工具栏按钮修复 ================= */
+#md-toolbar button { 
+    padding: 8px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--button-bg);
+    color: var(--button-text);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: all 0.25s ease;
+    min-width: 36px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+    
+    outline: none !important;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+    -moz-user-select: none !important;
+    -ms-user-select: none !important;
+}
+
+#md-toolbar button:focus {
+    outline: none !important;
+    box-shadow: none !important;
+}
+
+#md-toolbar button:hover {
+    background: var(--button-hover);
+    border-color: var(--primary-color);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px var(--shadow-color);
+}
+
+/* 工具提示 */
+#md-toolbar button[title] {
+    position: relative;
+}
+
+#md-toolbar button[title]:hover::after {
+    content: attr(title);
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #333;
+    color: #fff;
+    padding: 4px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    white-space: nowrap;
+    z-index: 1000;
+    margin-bottom: 5px;
+}
+
+/* ================= 状态栏样式 ================= */
+#statusbar {
+    position: fixed; 
+    bottom: -50px;
+    left: 0; 
+    width: 100%;
+    background: var(--statusbar-bg); 
+    color: var(--statusbar-text); 
+    font-size: 14px; 
+    padding: 8px 16px;
+    text-align: center; 
+    z-index: 100;
+    letter-spacing: 1px;
+    box-shadow: 0 -2px 12px var(--shadow-color);
+    transition: bottom 0.3s ease;
+}
+
+#statusbar.show {
+    bottom: 0;
+}
+
+/* ================= 音乐播放器样式 ================= */
+#music-player .aplayer,
+#music-player .aplayer * {
+    z-index: 9999 !important;
+}
+
+
+
+
+/* ================= 光标系统样式 ================= */
+/* 本地光标样式 */
+#editor {
+    caret-color: #000000 !important;
+}
+
+@media (prefers-color-scheme: dark) {
+    #editor {
+        caret-color: #FFFFFF !important;
+    }
+}
+
+#editor:focus {
+    caret-color: var(--primary-color) !important;
+}
+
+/* 远程光标系统样式 */
+#remote-cursors-container {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 100;
+    overflow: hidden;
+}
+
+.remote-cursor {
+    position: absolute;
+    transform: translate(-50%, 0);
+    pointer-events: none;
+    transition: top 0.15s ease, left 0.15s ease;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    filter: drop-shadow(1px 1px 2px rgba(0,0,0,0.3));
+    padding-top: 5px;
+}
+
+.cursor-line {
+    width: 2px;
+    height: var(--cursor-height, 20px);
+    background-color: currentColor;
+    position: relative;
+    border-radius: 1px;
+    animation: cursor-blink 1.2s infinite;
+}
+
+.cursor-label {
+    background: currentColor !important;
+    color: white !important;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: bold;
+    white-space: nowrap;
+    margin-bottom: 4px;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.9;
+}
+
+/* 光标动画 */
+@keyframes cursor-blink {
+    0%, 50% { opacity: 1; }
+    51%, 100% { opacity: 0.4; }
+}
+
+/* ================= 登录页面样式 ================= */
+.login-center {
+    display: flex; 
+    flex-direction: column; 
+    align-items: center; 
+    justify-content: center;
+    height: 100vh;
+    padding: 20px;
+    box-sizing: border-box;
+}
+
+.login-center form {
+    background: var(--form-bg);
+    padding: 32px 40px;
+    border-radius: 16px;
+    box-shadow: 0 6px 24px var(--shadow-color);
+    min-width: 320px;
+    max-width: 400px;
+    width: 100%;
+    transition: background-color 0.3s;
+}
+
+.login-center input[type="password"] {
+    font-size: 2em; 
+    padding: 12px; 
+    margin: 16px 0; 
+    border-radius: 8px; 
+    border: 1px solid var(--border-color);
+    width: 100%; 
+    box-sizing: border-box;
+    text-align: center;
+    background: var(--bg-color);
+    color: var(--text-color);
+    transition: all 0.3s;
+}
+
+.login-center input[type="submit"] {
+    font-size: 1.5em; 
+    padding: 10px 30px; 
+    border-radius: 8px; 
+    background: var(--primary-color); 
+    color: #fff; 
+    border: none;
+    cursor: pointer; 
+    transition: background-color 0.2s;
+    width: 100%;
+}
+
+.login-center input[type="submit"]:hover {
+    background: var(--primary-hover);
+}
+
+.login-center h3 { 
+    font-size: 2em; 
+    margin-bottom: 12px; 
+    text-align: center;
+    color: var(--text-color);
+}
+
+.error-message { 
+    font-size: 1.2em; 
+    color: var(--error-color);
+    text-align: center;
+    margin-top: 16px;
+}
+
+/* ================= 响应式设计 ================= */
+
+/* 移动端响应式设计 (max-width: 768px) */
+@media (max-width: 768px) {
+    #sidebar-toggle {
+        display: block;
+    }
+    
+    #sidebar-toggle .btn-text {
+        display: none;
+    }
+    
+    #bookshelf-panel {
+        position: fixed;
+        top: 0;
+        left: -100%;
+        width: 280px;
+        height: 100vh;
+        z-index: 1000;
+        box-shadow: 2px 0 10px var(--shadow-color);
+        transition: left 0.3s ease;
+        display: block !important;
+    }
+    
+    #bookshelf-panel.show {
+        left: 0;
+    }
+    
+    
+    /* 移动端远程光标 */
+    .cursor-line {
+        width: 3px;
+        height: var(--cursor-height, 22px);
+    }
+    
+    .cursor-label {
+        font-size: 10px;
+        max-width: 100px;
+    }
+    
+    /* 侧边栏遮罩 */
+    .sidebar-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.5);
+        z-index: 999;
+        opacity: 0;
+        visibility: hidden;
+        transition: all 0.3s ease;
+    }
+    
+    .sidebar-overlay.show {
+        opacity: 1;
+        visibility: visible;
+    }
+}
+
+/* 平板设备优化 (769px - 1024px) */
+@media (min-width: 769px) and (max-width: 1024px) {
+    #bookshelf-panel {
+        width: 220px;
+        min-width: 220px;
+    }}
+    
+
+
+
+
+/* PC端响应式设计 (min-width: 769px) */
+@media (min-width: 769px) {
+    #bookshelf-panel.hidden {
+        width: 0 !important;
+        min-width: 0 !important;
+        padding: 0 !important;
+        border-right: none !important;
+        overflow: hidden !important;
+        display: none !important;
+    }
+    
+    #editor-panel.expanded {
+        width: 100% !important;
+    }
+    
+    #sidebar-toggle.desktop {
+        display: block;
+        position: relative;
+        top: auto;
+        left: auto;
+        margin-bottom: 8px;
+    }
+    
+    /* 确保PC端侧边栏默认显示 */
+    #bookshelf-panel {
+        display: block !important;
+        width: 250px !important;
+    }
+}
+
+/* 超大屏幕优化 (min-width: 1600px) */
+@media (min-width: 1600px) {
+    #bookshelf-panel {
+        width: 300px;
+        min-width: 300px;
+    }
+    
+    #editor-panel {
+        width: calc(100% - 300px) !important;
+    }
+    
+}
+
+
+.aplayer-title { 
+    color: #000;
+}
+
+.aplayer-list-title{
+   color: #000; 
+}
+
+
+/* 🔥 字符统计样式 - 固定在编辑器左下角 */
+#char-count-container {
+    position: fixed;
+    bottom: 15px;
+    left: 269px;
+    z-index:  9999; /* 确保在最上层 */
+    pointer-events: none; /* 不阻挡点击事件 */
+}
+
+
+#char-count:hover {
+    background: rgba(0, 0, 0, 0.85);
+    transform: scale(1.05);
+}
+
+/* 暗黑模式适配 */
+.dark-mode #char-count {
+    background: rgba(50, 50, 50, 0.85);
+    color: #e0e0e0;
+}
+
+.dark-mode #char-count:hover {
+    background: rgba(70, 70, 70, 0.95);
+}
+
+/* 移动端适配 */
+@media (max-width: 768px) {
+    #char-count-container {
+        bottom: 24px; /* 避免被音乐播放器遮挡 */
+        left: 18px;
+    }
+    
+    #char-count {
+        padding: 6px 12px;
+        font-size: 12px;
+    }
+ }
+ 
+ 
+ 
+
+    
+    /* 编辑器内容区 - 确保相对定位 */
+.editor-content {
+    flex: 1;
+    height: calc(100vh - 150px);
+    overflow: hidden;
+    position: relative; /* 🔥 关键：确保遮罩定位正确 */
+}
+
+
+
+
+/* 编辑器锁定遮罩（合并样式，支持暗黑模式） */
+.editor-lock-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background: rgba(255,255,255,0.3);
+    z-index: 2;
+    cursor: not-allowed;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #666;
+    font-size: 14px;
+    backdrop-filter: blur(2px);
+    transition: opacity 0.3s ease;
+    opacity: 1;
+    pointer-events: auto;
+}
+.editor-lock-overlay.hidden {
+    opacity: 0;
+    pointer-events: none;
+    display: none;
+}
+.editor-lock-message {
+    background: white;
+    padding: 24px 32px;
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.15);
+    border: 2px solid #e0e0e0;
+    text-align: center;
+    max-width: 300px;
+    color: #666;
+}
+.dark-mode .editor-lock-overlay {
+    background: rgba(0,0,0,0.3);
+    color: #e0e0e0;
+}
+.dark-mode .editor-lock-message {
+    background: #2d2d2d;
+    border-color: #444;
+    color: #e0e0e0;
+}
+
+/* 移动端适配 */
+@media (max-width: 768px) {
+    .editor-content {
+        height: calc(100vh - 120px);
+    }
+    
+    .editor-lock-message {
+        padding: 20px 24px;
+        max-width: 250px;
+    }
+}
+
+    
+
+    /* 清除 Vditor 残留样式，保留主编辑器样式 */
+
+
+
+
+
+.editor-lock-overlay.hidden {
+    opacity: 0;
+    pointer-events: none;
+}
+
+.editor-lock-message {
+    background: white;
+    padding: 12px 24px;
+    border-radius: 8px;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+    border: 1px solid #e0e0e0;
+    text-align: center;
+}
+
+.dark-mode .editor-lock-overlay {
+    background: rgba(0, 0, 0, 0.2);
+    color: #e0e0e0;
+}
+
+.dark-mode .editor-lock-message {
+    background: #2d2d2d;
+    border-color: #444;
+    color: #e0e0e0;
+}
+    /* Vditor 编辑器容器样式 */
+    #vditor {
+        width: 100%;
+        height: 95% !important;
+        min-height: 500px;
+    }
+    
+    /* 编辑器内容区高度调整 */
+    .editor-content {
+        flex: 1;
+        height: calc(100vh - 150px);
+        overflow: hidden;
+    }
+    
+    /* 移动端适配 */
+    @media (max-width: 768px) {
+        .editor-content {
+            height: calc(100vh - 120px);
+        }
+        #vditor {
+            min-height: 400px;
+        }
+    }
+    
+    /* 远程光标系统样式（保留） */
+    #remote-cursors-container {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 100;
+        overflow: hidden;
+    }
+
+    .remote-cursor {
+        position: absolute;
+        width: 18px;
+        height: 24px;
+        transform: translate(-50%, -100%);
+        pointer-events: none;
+        transition: top 0.1s ease, left 0.1s ease;
+        filter: drop-shadow(1px 1px 2px rgba(0,0,0,0.3));
+    }
+
+    .cursor-body {
+        position: absolute;
+        width: 100%;
+        height: 100%;
+        clip-path: path('M 9 0 C 13.97 0 18 4.03 18 9 C 18 13.97 13.97 18 9 18 C 7.34 18 5.84 17.34 4.75 16.25 L 0.5 20.5 C 0.22 20.78 0 22 0 22 L 0 0 C 0 0 0.22 1.22 0.5 1.5 L 4.75 5.75 C 5.84 4.66 7.34 4 9 4 C 13.97 4 18 0 18 0 Z');
+        border-radius: 50% 50% 50% 0;
+        transform: rotate(-45deg);
+    }
+
+    .cursor-tip {
+        position: absolute;
+        bottom: -3px;
+        left: 50%;
+        width: 6px;
+        height: 6px;
+        background: inherit;
+        border-radius: 50%;
+        transform: translateX(-50%);
+    }
+
+    .cursor-label {
+        position: absolute;
+        top: -25px;
+        left: 50%;
+        transform: translateX(-50%);
+        background: inherit;
+        color: white;
+        padding: 2px 8px;
+        border-radius: 12px;
+        font-size: 12px;
+        font-weight: bold;
+        white-space: nowrap;
+        opacity: 0.8;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+    }
+
+    @keyframes cursor-pulse {
+        0% { opacity: 0.7; transform: scale(1); }
+        50% { opacity: 1; transform: scale(1.05); }
+        100% { opacity: 0.7; transform: scale(1); }
+    }
+
+    .remote-cursor.active {
+        animation: cursor-pulse 1.5s ease-in-out infinite;
+    }
+    
+    /* 模式切换按钮样式 */
+    #mode-toggle {
+        padding: 8px 16px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--button-bg);
+        color: var(--button-text);
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 500;
+        transition: all 0.3s ease;
+        height: 36px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    
+    #mode-toggle:hover {
+        background: var(--button-hover);
+        transform: translateY(-1px);
+        box-shadow: 0 2px 6px var(--shadow-color);
+    }
+    
+    /* 退出按钮 */
+    #logout-btn {
+        padding: 8px 16px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: #d32f2f;
+        color: white;
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 500;
+        transition: all 0.3s ease;
+        height: 36px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    
+    #logout-btn:hover {
+        background: #b71c1c;
+        transform: translateY(-1px);
+        box-shadow: 0 2px 6px rgba(211, 47, 47, 0.2);
+    }
+    
